@@ -1,10 +1,13 @@
 namespace bsandbox
 
+const VERSION: str = "1.0.2"
+
 extern service Kernel {
+    fn owner_access(@ptr s: [u8]) -> i32 = "bs_owner_access"
     fn path(@ptr s: [u8], mut buf: [u8]) -> i64 fails { std.os.Errno } = "bs_path"
     fn restricted() -> i32 = "bs_restricted"
     fn info(mut buf: [u8], mut abi: i32, mut sec: i32) -> u64 = "bs_info"
-    fn run(data: [u8], rules: [u8], filter: [u8], ms: u64, flags: i32, mut signal: i32, mut timed: i32, @ptr denial: [u8]) -> i32 = "bs_run"
+    fn run(data: [u8], rules: [u8], filter: [u8], ms: u64, flags: i32, mut signal: i32, mut timed: i32, mut fault: i32, @ptr denial: [u8]) -> i32 = "bs_run"
     fn sockname(fd: i32, @ptr mut addr: [u8], mut len: u32) -> i32 = "getsockname"
 }
 
@@ -20,7 +23,7 @@ fn help() -> str {
     r#"Use this instead of raw sandbox-exec / uncontained commands
   bsandbox run --env-clean --timeout 2s -- /usr/bin/true
 
-bsandbox 1.0.1
+bsandbox 1.0.2
   bsandbox run [OPTIONS] -- COMMAND [ARG...]
   bsandbox check [OPTIONS]
   bsandbox doctor [--json]
@@ -33,6 +36,7 @@ Run and check options (use each once unless marked repeatable)
   --ro PATH          Read-only directory or file (repeatable)
   --rw DIR           Writable root (repeatable, defaults to cwd)
   --deny PATH        Always deny this subtree (repeatable)
+  --allow-secret PATH  Exempt one existing single-link file (repeatable, deny wins)
   --no-net           Default. Choose one of --no-net, --allow-localhost, --allow-net
   --env-clean        Pass only a system PATH and kept variables
   --keep-env NAME    Preserve a variable in clean mode (repeatable)
@@ -40,7 +44,9 @@ Run and check options (use each once unless marked repeatable)
   --timeout 500ms    Kill the process group on expiry (ms, s or m)
   --dry-run          Print the plan like check. Run still requires -- COMMAND.
   --show-profile     Alias for --dry-run
-  --json             Reserve stdout for JSON and send child output to stderr
+  --json             Print one plan, receipt, diagnostic or error. Child output goes to stderr.
+  check --json       Include roots, exceptions, timeout_ms, broker and the profile
+  doctor --json      Include version, restricted and Linux broker_available
 
 Exit codes
   0 success, 1 failed torture checks, 2 invalid input
@@ -53,6 +59,7 @@ Exit codes
 @derive(std.Json)
 struct Report {
     os: str, arch: str, kernel: str, backend: str, landlock_abi: i32,
+    version: str, restricted: bool, broker_available: bool,
     seccomp: bool, seatbelt: bool, available: bool,
 }
 
@@ -76,9 +83,13 @@ fn doctor(json: bool) -> u8 needs { Kernel, std.sys.Stdio } fails { std.sys.IoEr
     mut_data.push_byte(0)
     let sig: i32 = 0
     let timeout: i32 = 0
-    let denial = cstring(refusal(Kernel.restricted() != 0))
-    let ok = Kernel.run(mut_data, rules, seccomp("none", false), 0, 0, mut sig, mut timeout, denial) == 0
+    let fault: i32 = 0
+    let restricted = Kernel.restricted() != 0
+    let denial = cstring(refusal(restricted))
+    let ok = Kernel.run(mut_data, rules, seccomp("none", false), 0, 0, mut sig, mut timeout, mut fault, denial) == 0
+    let broker = !mac && ok && Kernel.run(mut_data,rules,seccomp("localhost",true),0,4,mut sig,mut timeout,mut fault,denial) == 0
     let report = Report {
+        version: VERSION, restricted: restricted, broker_available: broker,
         os: if mac { "macos" } else { "linux" }, arch: if mac { "arm64" } else { "x86_64" },
         kernel: version.clone(), backend: backend(), landlock_abi: abi, seccomp: sec == 1, seatbelt: mac && ok, available: ok,
     }
@@ -115,7 +126,10 @@ fn payload(r: Request, cwd: str, tmp: str) -> std.bytes.Bytes needs { std.sys.En
 @derive(std.Json)
 struct Receipt { exit_code: i32, elapsed_ms: f64, backend: str, timed_out: bool, killed_signal: i32 }
 @derive(std.Json)
-struct Preview { backend: str, cwd: str, network: str, profile: str }
+struct Preview {
+    backend: str, cwd: str, network: str, profile: str,
+    ro: Vec<str>, rw: Vec<str>, deny: Vec<str>, exceptions: Vec<str>, timeout_ms: u64, broker: bool,
+}
 
 fn execute(r: Request, tmp: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.os.Libc, Kernel } fails { Invalid, std.sys.IoError } {
     let start = std.perf.now_ns()
@@ -123,30 +137,64 @@ fn execute(r: Request, tmp: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sy
     let plan = compile_plan(roots, r.policy.network, r.preview)?
     if r.preview {
         if r.json {
-            output(std.json.encode(Preview { backend: backend(), cwd: roots.cwd.clone(), network: r.policy.network.clone(), profile: plan.profile.clone() }))?
+            output(std.json.encode(Preview { backend: backend(), cwd: roots.cwd.clone(), network: r.policy.network.clone(), profile: plan.profile.clone(),
+                rw: roots.rw.clone(), ro: roots.ro.clone(), deny: roots.deny.clone(), exceptions: roots.exceptions.clone(),
+                timeout_ms: r.policy.timeout, broker: plan.broker }))?
         } else { output(plan.profile)? }
         return 0
     }
     let sig: i32 = 0
     let timed: i32 = 0
+    let fault: i32 = 0
     let flags: i32 = 0
     if r.json { flags = flags + 1 }
     if r.policy.clean { flags = flags + 2 }
-    if std.os.target() is .Linux && (plan.broker || r.policy.network == "localhost") { flags = flags + 4 }
+    if plan.broker { flags = flags + 4 }
     let denial = cstring(refusal(Kernel.restricted() != 0))
-    let code = Kernel.run(payload(r, roots.cwd, tmp), plan.rules, plan.filter, r.policy.timeout, flags, mut sig, mut timed, denial)
+    let code = Kernel.run(payload(r, roots.cwd, tmp), plan.rules, plan.filter, r.policy.timeout, flags, mut sig, mut timed, mut fault, denial)
     if r.json {
+        // The shared errno is set before exec. A child can itself return 78, 126 or 127.
+        if fault != 0 && timed == 0 && sig == 0 {
+            let message = if code == 127 { "command not found" } else if code == 126 { "cannot execute command" } else { "sandbox setup failed" }
+            output(std.json.encode(Diagnostic { error: message, exit_code: code.to_u8(),
+                denied: fault == std.os.EPERM || fault == std.os.EACCES, restricted: Kernel.restricted() != 0 }))?
+            return code.to_u8()
+        }
         let elapsed = (std.perf.now_ns()-start).to_f64() / 1000000.0
         output(std.json.encode(Receipt { exit_code: code, elapsed_ms: elapsed, backend: backend(), timed_out: timed != 0, killed_signal: sig }))?
     }
     code.to_u8()
 }
 
+// Retry only on the owned, canonical tree. Never chmod a file or follow a link.
+fn repair_temp(path: str) needs { std.sys.Fs, Kernel } fails { std.sys.IoError } {
+    let todo: Vec<str> = [path.clone()]
+    while !todo.is_empty() {
+        let dir = todo.pop() ?? break
+        if std.sys.Fs.stat(dir)?.kind != .Dir || std.sys.Fs.resolve(dir)? != dir || Kernel.owner_access(cstring(dir)) != 0 {
+            fail std.sys.IoError { path: dir.clone(), kind: .Denied }
+        }
+        for item in std.sys.Fs.list(dir)? {
+            if item.kind == .Dir { todo.push(std.path.join(dir,item.name)) }
+        }
+    }
+    std.sys.Fs.remove_tree(path)?
+}
+
+fn cleanup(move tmp: std.r#test.TempDir) needs { std.sys.Fs, std.sys.Stdio, Kernel } {
+    let path = tmp.path().clone()
+    try { std.r#test.TempDir.close(move tmp)? } catch {
+        std.sys.IoError { .. } => {
+            if (try repair_temp(path)).is_err() { std.sys.Stdio.eprintln("bsandbox: warning: cannot clean private temp $path") }
+        },
+    }
+}
+
 fn dispatch(a: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc, Kernel } fails { Invalid, std.sys.IoError } {
     if a.is_empty() { fail Invalid { message: "missing subcommand" } }
     if one_of(["--help","-h","--version"],a[0]) {
         if a.len() > 1 { fail Invalid { message: "unexpected argument ${std.json.encode(a[1])} after ${a[0]}" } }
-        output(if a[0] == "--version" { "bsandbox 1.0.1" } else { help() })?
+        output(if a[0] == "--version" { "bsandbox $VERSION" } else { help() })?
         return 0
     }
     if !one_of(["run","check","doctor","torture-check","__probe"],a[0]) {
@@ -154,8 +202,7 @@ fn dispatch(a: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, s
     }
     if a.len() == 2 && one_of(["--help","-h"],a[1]) && a[0] != "__probe" { output(help())?; return 0 }
     if (std.sys.Env.var("BSANDBOX_OFF") ?? "") == "1" {
-        std.sys.Stdio.eprintln("bsandbox disabled by BSANDBOX_OFF")
-        return 78
+        return diagnostic(wants_json(a),"bsandbox disabled by BSANDBOX_OFF",false,78)
     }
     if a[0] == "doctor" || a[0] == "torture-check" {
         let flag = if a[0] == "doctor" { "--json" } else { "--all" }
@@ -176,7 +223,7 @@ fn dispatch(a: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, s
     let r = parse(a)?
     if r.policy.temp {
         let tmp = std.r#test.TempDir.with_prefix("bsandbox")?
-        defer std.r#test.TempDir.close(move tmp)?
+        defer cleanup(move tmp)
         return execute(r, tmp.path())?
     }
     execute(r, "")?
@@ -217,23 +264,43 @@ fn telemetry_command(command: str) -> str {
     }
 }
 
+@derive(std.Json)
+struct Diagnostic { error: str, exit_code: u8, denied: bool, restricted: bool }
+
+fn wants_json(args: Vec<str>) -> bool {
+    for word in args {
+        if word == "--" { break }
+        if word == "--json" { return true }
+    }
+    false
+}
+
+priv fn diagnostic(json: bool, message: str, denied: bool, code: u8) -> u8 needs { Kernel, std.sys.Stdio } {
+    let restricted = Kernel.restricted() != 0
+    let exit = if denied && restricted { 78u8 } else { code }
+    if denied { std.sys.Stdio.eprintln("${refusal(restricted)}\nbsandbox: $message (permission denied)") }
+    else if exit == 2 { std.sys.Stdio.eprintln("bsandbox: $message\nTry bsandbox run -- /usr/bin/true") }
+    else { std.sys.Stdio.eprintln("bsandbox: $message") }
+    if json {
+        let error = Diagnostic { error: message.clone(), exit_code: exit, denied: denied, restricted: restricted }
+        if (try output(std.json.encode(error))).is_err() { return 78 }
+    }
+    exit
+}
+
 fn measured_cli(args: Vec<std.bytes.Bytes>, out: std.sync.Atomic<u64>) -> u8
     needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc, Kernel }
 {
     provide { CountStdout(out) } {
+        let a: Vec<str> = []
+        let malformed = false
+        for word in args { a.push(word.to_str() ?? { malformed = true; "" }) }
         try {
-            let a: Vec<str> = []
-            for word in args { a.push(word.to_str() ?? fail Invalid { message: "non-UTF-8 argument" }) }
+            if malformed { fail Invalid { message: "non-UTF-8 argument" } }
             dispatch(a)?
         } catch {
-            Invalid { message, denied } => {
-                if denied {
-                    let restricted = Kernel.restricted() != 0
-                    std.sys.Stdio.eprintln("${refusal(restricted)}\nbsandbox: $message (permission denied)")
-                    if restricted { 78 } else { 2 }
-                } else { std.sys.Stdio.eprintln("bsandbox: $message\nTry bsandbox run -- /usr/bin/true"); 2 }
-            },
-            std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("bsandbox: I/O failed at $path"); 78 },
+            Invalid { message, denied } => diagnostic(wants_json(a),message,denied,2),
+            std.sys.IoError { path, kind } => diagnostic(wants_json(a),"I/O failed at $path",inspection_error("",kind).denied,78),
         }
     }
 }
@@ -249,5 +316,31 @@ pub fn main() -> u8 {
         let code = measured_cli(args, out)
         btelemetry.finish_with_bytes(span, out.load(.Relaxed), code)
         code
+    }
+}
+
+test "json errors respect the command separator" {
+    assert wants_json(["check","--broken","--json"])
+    assert !wants_json(["run","--broken","--","echo","--json"])
+    let d = Diagnostic { error: "bad input", exit_code: 2, denied: false, restricted: true }
+    assert std.json.decode<Diagnostic>(std.json.encode(d))?.restricted
+}
+
+test "temp cleanup leaves symlink targets alone" {
+    provide { std.sys.Host, std.os.Libc, Kernel } {
+        let outside = std.r#test.TempDir.with_prefix("outside")?
+        defer std.r#test.TempDir.close(move outside)?
+        let other = "${outside.path()}/target"
+        std.os.mkdir(other,0o750)?
+        let before = std.sys.Fs.stat(other)?.mode
+        let path = {
+            let tmp = std.r#test.TempDir.with_prefix("private")?
+            defer cleanup(move tmp)
+            let root = tmp.path()
+            std.sys.Fs.symlink(other,"$root/link")?
+            std.os.mkdir("$root/locked",0)?
+            root.clone()
+        }
+        assert !std.sys.Fs.exists(path)? && std.sys.Fs.stat(other)?.mode == before
     }
 }

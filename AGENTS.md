@@ -11,10 +11,17 @@ the affected symbols and `blood map --hotspots`.
   denials across canonicalization, parent grants, secret exceptions and brokered opens.
 - Keep fixtures disposable. Count a negative probe only when the program reports
   EPERM or EACCES. A failed launch cannot prove enforcement.
-- For 1.0.1, keep permission errors distinct from missing or invalid entries.
+- Keep permission errors distinct from missing or invalid entries.
   Use inherited restrictions only to explain a denial. Test nested inspection
   and setup with the kill switch off. Require exit 78 and no command marker.
-  Accept a racing child setpgid EPERM only after verifying its group ID equals its PID.
+  Only the child sets its process group before exec. A concurrent parent
+  setpgid can race on Darwin. Accept EPERM only for an already correct group.
+- In 1.0.2, preserve read-only ancestors, full credential paths and explicit
+  denials, including dangling names and `/dev/null`. Keep `--allow-secret` and
+  TOML exceptions on the same validation path. Test JSON errors separately
+  from real child exits. Keep the Linux listener probe separate from base availability.
+- Wait on kqueue or pidfd events. Reset interruption and broker state for each run.
+  Preserve the received signal and the child status across private temp cleanup.
 - Update the README, example, CLI help and relevant comments with behavior changes.
   Keep credentials, personal paths and private identifiers out of the repository.
   Leave the license unchanged.

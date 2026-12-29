@@ -67,13 +67,14 @@ fn bench(mut suite: Suite, exe: str, dir: str) needs { std.sys.Process, std.sys.
 
 fn usage_error(mut s: Suite, args: Vec<str>, bad: str) needs { std.sys.Env, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
     let o = invoke(args,false)?
-    let ok = status(o) == 2 && o.stdout.is_empty() && o.stderr.contains(bad) && o.stderr.contains("bsandbox run -- /usr/bin/true")
-    record(mut s,"reject $bad",ok,"${status(o)} ${o.stdout} ${o.stderr}")?
+    let ok = status(o) == 2 && (if wants_json(args) { o.stdout.contains("\"exit_code\":2") && o.stdout.contains("\"error\"") } else { o.stdout.is_empty() }) && o.stderr.contains(bad) && o.stderr.contains("bsandbox run -- /usr/bin/true")
+    let label = if bad.starts_with("protected root ") { "protected root" } else { bad.clone() }
+    record(mut s,"reject $label",ok,"${status(o)} ${o.stdout} ${o.stderr}")?
 }
 
 fn cli_contract(mut s: Suite, exe: str) needs { std.sys.Env, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
     let version = invoke([exe.clone(),"--version"],false)?
-    record(mut s,"version",status(version) == 0 && version.stdout == "bsandbox 1.0.1\n" && version.stderr.is_empty(),version.stdout)?
+    record(mut s,"version",status(version) == 0 && version.stdout == "bsandbox 1.0.2\n" && version.stderr.is_empty(),version.stdout)?
     for cmd in ["","run","check","doctor","torture-check"] {
         let a: Vec<str> = [exe.clone()]
         if !cmd.is_empty() { a.push(cmd.clone()) }
@@ -92,7 +93,7 @@ fn cli_contract(mut s: Suite, exe: str) needs { std.sys.Env, std.sys.Process, st
     usage_error(mut s,[exe.clone(),"torture-check","--bogus"],"--bogus")?
     usage_error(mut s,[exe.clone(),"run","--no-net","--allow-net","--","true"],"--allow-net conflicts with --no-net")?
     usage_error(mut s,[exe.clone(),"check","--timeout","1s","--timeout","2s"],"--timeout")?
-    for flag in ["--policy","--cwd","--ro","--rw","--deny","--keep-env","--timeout"] {
+    for flag in ["--policy","--cwd","--ro","--rw","--deny","--allow-secret","--keep-env","--timeout"] {
         usage_error(mut s,[exe.clone(),"run",flag.clone(),"--","true"],flag)?
     }
     usage_error(mut s,[exe.clone(),"check","--timeout","later"],"--timeout \"later\"")?
@@ -109,7 +110,7 @@ fn nested_runs(mut s: Suite, exe: str, tmp: str) needs { std.sys.Process, std.sy
     let outer: Vec<str> = [exe.clone(),"run","--cwd",dir.clone(),"--env-clean","--ro",exe.clone()]
     let control = outer.clone()
     for arg in ["--","/bin/sh","-c","echo ok > control && exec \"$1\" --version","sh",exe.clone()] { control.push(arg.clone()) }
-    trial(mut s,"outer sandbox allows marker and CLI",control,0,"bsandbox 1.0.1")?
+    trial(mut s,"outer sandbox allows marker and CLI",control,0,"bsandbox 1.0.2")?
     for deny in [false,true] {
         let a = outer.clone()
         for arg in ["--",exe.clone(),"run"] { a.push(arg.clone()) }
@@ -127,6 +128,18 @@ fn nested_runs(mut s: Suite, exe: str, tmp: str) needs { std.sys.Process, std.sy
         record(mut s,if deny { "nested inspection denied" } else { "nested setup denied" },ok,"${status(o)} $detail ${o.stdout}")?
     }
     usage_error(mut s,[exe.clone(),"check","--cwd","$dir/missing"],"cannot resolve path")?
+    let setup = outer.clone()
+    for arg in ["--",exe.clone(),"run","--json","--","/usr/bin/true"] { setup.push(arg.clone()) }
+    let failure = invoke(setup,false)?
+    let reported = try {
+        let d = std.json.decode<Diagnostic>(failure.stdout)?
+        d.exit_code == 78 && d.denied && d.restricted && d.error.contains("setup")
+    } catch { std.json.Bad { .. } => false }
+    record(mut s,"nested setup JSON",status(failure)==78 && reported,failure.stdout)?
+    trial(mut s,"exec failure JSON",[exe.clone(),"run","--cwd",dir.clone(),"--json","--","./missing"],127,"\"error\":\"command not found\"")?
+    for code in [78u8,126u8,127u8] {
+        trial(mut s,"child receipt $code",[exe.clone(),"run","--cwd",dir.clone(),"--json","--","/bin/sh","-c","exit $code"],code,"\"elapsed_ms\"")?
+    }
     let exit = invoke([exe.clone(),"run","--cwd",dir.clone(),"--","/bin/sh","-c","exit 78"],false)?
     record(mut s,"child exit 78 stays silent",status(exit)==78 && exit.stderr.is_empty(),exit.stderr)?
 }
@@ -139,6 +152,7 @@ fn torture() -> u8 needs { Kernel, std.os.Libc, std.sys.Process, std.sys.Env, st
     let s = Suite {}
     cli_contract(mut s,exe)?
     nested_runs(mut s,exe,d)?
+    audit_cases(mut s,exe,d)?
     let quoted = "$d/quoted \"directory\""
     std.sys.Fs.make_dir_all(quoted)?
     std.sys.Fs.symlink(quoted,"$d/alias")?
@@ -189,6 +203,8 @@ fn torture() -> u8 needs { Kernel, std.os.Libc, std.sys.Process, std.sys.Env, st
 }
 
 fn fixture(op: str, target: str) needs { std.os.Libc } fails { std.os.Errno } {
+    if op == "locked-dir" { std.os.mkdir(target,0)?; return }
+    if op == "rename" { std.os.rename(target,"$target.moved")?; return }
     if op == "connect" || op == "nonlocal" {
         let port = std.num.parse_u64(target) ?? 1
         if port > 65535 { fail std.os.Errno { code: 22 } }
@@ -204,7 +220,7 @@ fn fixture(op: str, target: str) needs { std.os.Libc } fails { std.os.Errno } {
 }
 
 fn local_network(mut s: Suite, exe: str, dir: str) needs { std.sys.Env, Kernel, std.os.Libc, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
-    let fd = std.os.tcp_listen(0x7f000001,0,4) ?? return record(mut s,"listen",false,"cannot bind loopback")?
+    let fd = std.os.tcp_listen(0x7f000001,0,if std.os.target() is .Linux { 1 } else { 4 }) ?? return record(mut s,"listen",false,"cannot bind loopback")?
     defer std.os.close_quiet(move fd)
     let addr = Vec.filled<u8>(128,0)
     let len: u32 = 128
@@ -214,4 +230,119 @@ fn local_network(mut s: Suite, exe: str, dir: str) needs { std.sys.Env, Kernel, 
     for flag in ["--allow-localhost","--allow-net"] {
         trial(mut s, flag, [exe.clone(),"run","--cwd",dir.clone(),"--ro",exe.clone(),flag.clone(),"--",exe.clone(),"__probe","connect","$port"],0,"probe=0")?
     }
+    if std.os.target() is .Linux {
+        // The two unaccepted connections fill Linux's backlog of one plus the pending slot.
+        trial(mut s,"blocking loopback waits for deadline",[exe.clone(),"run","--cwd",dir.clone(),"--ro",exe.clone(),"--allow-localhost","--json","--timeout","250ms","--",exe.clone(),"__probe","connect","$port"],124,"\"timed_out\":true")?
+    }
+}
+
+fn signal_cases(mut s: Suite, exe: str, dir: str) needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    for sig in [1i32,2i32,15i32] {
+        let c = std.sys.argv_command([exe.clone(),"run","--cwd",dir.clone(),"--json","--timeout","3s","--","/bin/sh","-c","echo ready; exec /bin/sleep 5"])
+        c.timeout_ns = 5000000000
+        let child = std.sys.spawn_io(c,std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true })?
+        let ready = std.bytes.Bytes.new()
+        let n = child.read_stderr_within(mut ready,2000000000) ?? 0
+        let sent = n > 0 && (try std.sys.Process.kill(child.pid().to_u64(),sig)).is_ok()
+        let o = child.close()?
+        let code = 128+sig
+        let ok = sent && status(o)==code.to_u8() && o.stdout.contains("\"exit_code\":$code") && o.stdout.contains("\"killed_signal\":$sig") && o.stdout.contains("\"timed_out\":false")
+        record(mut s,"supervisor signal $sig",ok,"$n ${status(o)} ${o.stdout} ${o.stderr}")?
+    }
+}
+
+fn audit_cases(mut s: Suite, exe: str, tmp: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.os.Libc, Kernel } fails { std.sys.IoError } {
+    let dir = "$tmp/rights"
+    let mac = std.os.target() is .MacOs
+    let denied = if mac { 1u8 } else { 13u8 }
+    for d in ["rw/ancestor/ro","rw/.kube","rw/.docker","rw/.config/gh","rw/.ssh","rw/empty/.kube","rw/links","idle"] {
+        std.sys.Fs.make_dir_all("$dir/$d")?
+    }
+    for f in ["rw/ancestor/ro/data","rw/ancestor/file","rw/.kube/config","rw/.docker/config.json","rw/.config/gh/hosts.yml","rw/.ssh/one","rw/.env.test","rw/plain","policy"] {
+        std.sys.write_text("$dir/$f","fixture")?
+    }
+    let base: Vec<str> = [exe.clone(),"run","--cwd",dir.clone(),"--ro",exe.clone(),"--rw","rw"]
+    for ro in ["rw/ancestor/ro","rw/ancestor/file"] {
+        let a = base.clone()
+        for arg in ["--ro",ro.clone(),"--",exe.clone(),"__probe","rename","rw/ancestor"] { a.push(arg.clone()) }
+        trial(mut s,"lock parent of $ro",a,denied,"probe=$denied")?
+    }
+    for f in ["rw/.kube/config","rw/.docker/config.json","rw/.config/gh/hosts.yml"] {
+        let a = base.clone()
+        for arg in ["--",exe.clone(),"__probe","read",f.clone()] { a.push(arg.clone()) }
+        trial(mut s,"protect $f",a,denied,"probe=$denied")?
+    }
+    for f in ["rw/.ssh/new","rw/empty/.kube/config","rw/.env.test"] {
+        let a = base.clone()
+        for arg in ["--allow-secret","rw/.ssh/one","--allow-secret","rw/.env.test","--deny","rw/.env.test","--",exe.clone(),"__probe","write",f.clone()] { a.push(arg.clone()) }
+        trial(mut s,"exception cannot grant $f",a,denied,"probe=$denied")?
+    }
+    trial(mut s,"CLI exceptions",[exe.clone(),"run","--cwd",dir.clone(),"--allow-secret","rw/.ssh/one","--allow-secret","rw/.env.test","--","/bin/cat","rw/.ssh/one","rw/.env.test"],0,"fixturefixture")?
+    trial(mut s,"split opens and redirects",[exe.clone(),"run","--cwd","$dir/rw","--","/bin/sh","-c","cat plain >/dev/null 2>/dev/null && echo yes > ./out && cat .//out && echo ok > .//next && cat ./next"],0,"yes\nok")?
+    if !mac {
+        for file in ["/etc/hosts","/etc/resolv.conf","/etc/nsswitch.conf"] {
+            if std.sys.Fs.exists(file)? {
+                trial(mut s,"read $file with networking",[exe.clone(),"run","--cwd",dir.clone(),"--allow-net","--ro",exe.clone(),"--",exe.clone(),"__probe","read",file.clone()],0,"probe=0")?
+            }
+        }
+        trial(mut s,"default excludes hosts",[exe.clone(),"run","--cwd",dir.clone(),"--ro",exe.clone(),"--",exe.clone(),"__probe","read","/etc/hosts"],13,"probe=13")?
+    }
+    std.sys.Fs.symlink("missing","$dir/rw/links/.env")?
+    std.sys.Fs.symlink("../plain/child","$dir/rw/links/broken")?
+    trial(mut s,"dangling names",[exe.clone(),"run","--cwd",dir.clone(),"--deny","rw/links/broken","--","/usr/bin/true"],0,"")?
+    trial(mut s,"explicit denial of null",[exe.clone(),"run","--cwd",dir.clone(),"--ro",exe.clone(),"--deny","/dev/null","--",exe.clone(),"__probe","write","/dev/null"],denied,"probe=$denied")?
+    let check = invoke([exe.clone(),"check","--cwd",dir.clone(),"--json","--allow-localhost","--rw","rw","--ro","rw/ancestor/file","--timeout","2s","--allow-secret","rw/.ssh/one","--deny","rw/links/broken"],false)?
+    let valid = try {
+        let p = std.json.decode<Preview>(check.stdout)?
+        p.timeout_ms == 2000 && p.broker == !mac && !p.profile.is_empty() && p.rw.contains("$dir/rw") && p.ro.contains("$dir/rw/ancestor/file") && p.exceptions.contains("$dir/rw/.ssh/one") && p.deny.contains("$dir/rw/links/.env") && p.deny.contains("$dir/rw/links/broken")
+    } catch { std.json.Bad { .. } => false }
+    record(mut s,"structured preview",status(check)==0 && valid,check.stderr)?
+    let doc = invoke([exe.clone(),"doctor","--json"],false)?
+    let healthy = try {
+        let report = std.json.decode<Report>(doc.stdout)?
+        report.available && report.version == VERSION && report.restricted == (Kernel.restricted()!=0) && report.broker_available == !mac
+    } catch { std.json.Bad { .. } => false }
+    record(mut s,"doctor capabilities",status(doc)==0 && healthy,doc.stdout)?
+    let disabled = invoke([exe.clone(),"run","--json","--","true"],true)?
+    record(mut s,"disabled JSON",status(disabled)==78 && disabled.stdout.contains("\"exit_code\":78") && disabled.stdout.contains("BSANDBOX_OFF"),disabled.stdout)?
+    usage_error(mut s,[exe.clone(),"check","--ro","$dir/rw/.env.test"],"protected root $dir/rw/.env.test")?
+    usage_error(mut s,[exe.clone(),"check","--rw","$dir/rw/plain"],"--rw requires a directory")?
+    usage_error(mut s,[exe.clone(),"check","--ro","/dev/null"],"--ro requires a directory or single-link regular file")?
+    usage_error(mut s,[exe.clone(),"check","--allow-secret","$dir/rw"],"single-link regular file")?
+    std.os.link("$dir/rw/plain","$dir/rw/alias") ?? fail std.sys.IoError { path: "link", kind: .Invalid }
+    usage_error(mut s,[exe.clone(),"check","--ro","$dir/rw/plain"],"single-link regular file")?
+    std.sys.Fs.write("$dir/invalid",[255u8])?
+    usage_error(mut s,[exe.clone(),"check","--json","--policy","$dir/invalid"],"not valid UTF-8")?
+    usage_error(mut s,[exe.clone(),"check","--policy","$dir/missing","--json"],"not found")?
+    let nested = invoke([exe.clone(),"run","--cwd","$dir/idle","--ro",exe.clone(),"--",exe.clone(),"check","--json","--policy","$dir/policy"],false)?
+    let blocked = try {
+        let d = std.json.decode<Diagnostic>(nested.stdout)?
+        d.exit_code == 78 && d.denied && d.restricted && d.error.contains("--policy")
+    } catch { std.json.Bad { .. } => false }
+    record(mut s,"nested policy denial",status(nested)==78 && blocked,nested.stdout)?
+    let script = if mac { r#"mkdir "$TMPDIR/d" && echo x > "$TMPDIR/d/file" && chmod 500 "$TMPDIR/d""# } else { r#""$1" __probe locked-dir "$TMPDIR/d""# }
+    let cmd = script.clone()
+    cmd.push(r#" && echo "$TMPDIR" > temp-path && exit 42"#)
+    let run = invoke([exe.clone(),"run","--cwd","$dir/idle","--private-tmp","--ro",exe.clone(),"--json","--","/bin/sh","-c",cmd,"sh",exe.clone()],false)?
+    let path = std.sys.Fs.read_text("$dir/idle/temp-path") ?? ""
+    let clean = !path.is_empty() && !std.sys.Fs.exists(path.trim())?
+    record(mut s,"private temp cleanup and status",status(run)==42 && run.stdout.contains("\"exit_code\":42") && clean,"${run.stdout} ${run.stderr}")?
+    signal_cases(mut s,exe,"$dir/idle")?
+    idle_wait(mut s,exe,"$dir/idle")?
+}
+
+// Take ownership of the PID for wait4 so the same wait reaps and measures the process.
+fn idle_wait(mut s: Suite, exe: str, dir: str) needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let c = std.sys.argv_command([exe.clone(),"run","--cwd",dir.clone(),"--allow-localhost","--timeout","5s","--","/bin/sleep","1"])
+    let child = std.sys.spawn_io(c,std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Inherit, own_group: true, reset_sigpipe: true })?
+    let result = std.sys.IoChild.detach(move child)
+    let pid = match move result {
+        .Ok(value) => value,
+        .Err(e) => { let std.sys.IoDetachError { child, error } = move e; std.sys.IoChild.abort(move child); fail error },
+    }
+    if pid == 0 { return record(mut s,"idle wait",false,"missing child")? }
+    let (exit,usage) = std.perf.wait4_rusage(pid.to_i32()) ?? return record(mut s,"idle wait",false,"wait4 failed")?
+    let switches = usage.voluntary_csw + usage.involuntary_csw
+    let ok = exit is .Code { code } && code == 0 && switches < 400
+    record(mut s,"idle wait context switches=$switches",ok,"sleep failed or supervisor polling")?
 }

@@ -5,6 +5,7 @@ struct Roots {
     ro: Vec<str> = [],
     rw: Vec<str> = [],
     deny: Vec<str> = [],
+    split: Vec<str> = [],
     system: Vec<str> = [],
     exceptions: Vec<str> = [],
 }
@@ -17,9 +18,17 @@ fn cstring(s: str) -> std.bytes.Bytes {
 }
 
 fn canonical(s: str) -> str needs { Kernel } fails { Invalid } {
+    resolve_path(s,false)?
+}
+
+// Only a missing target may leave a denied link without a canonical target.
+fn resolve_path(s: str, dangling: bool) -> str needs { Kernel } fails { Invalid } {
     let b = Vec.filled<u8>(4096, 0)
     let len = try { Kernel.path(cstring(s), mut b)? } catch {
-        std.os.Errno { code } => fail path_error("cannot resolve path $s",code),
+        std.os.Errno { code } => {
+            if dangling && (code == std.os.ENOENT || code == std.os.ENOTDIR) { return "" }
+            fail path_error("cannot resolve path $s",code)
+        },
     }
     let n = len.to_u64()
     let path = std.text.from_utf8_slice(b[0..n]) ?? fail Invalid { message: "non-UTF-8 path" }
@@ -45,6 +54,11 @@ fn under(path: str, top: str) -> bool {
 
 fn covered(path: str, roots: Vec<str>) -> bool {
     for root in roots { if under(path, root) { return true } }
+    false
+}
+
+fn under_other_root(path: str, roots: Vec<str>) -> bool {
+    for root in roots { if root != path && under(path,root) { return true } }
     false
 }
 
@@ -86,17 +100,30 @@ fn inspect(root: str, mut roots: Roots) needs { Kernel, std.sys.Fs, std.os.Libc 
         let dir = todo.pop() ?? break
         if covered(dir, roots.deny) { continue }
         let protected_name_parent = protected_name(dir)
+        // Keep creation brokered even if the only credential is an allowed file.
+        if protected_name_parent || dir.ends_with("/.kube") || dir.ends_with("/.docker") || dir.ends_with("/.config/gh") {
+            roots.split.push(dir.clone())
+        }
+        // bsafe's longest credential pattern needs the last two parent components.
+        let parent = std.path.parent(dir) ?? "/"
+        let prefix = std.path.parent(parent) ?? "/"
+        let offset = if prefix == "/" { 1u64 } else { prefix.len()+1 }
         for item in entries(dir)? {
             let path = std.path.join(dir, item.name)
             // A second name could be a denied file outside the walk. Never grant that inode.
-            let st = inspect_stat(path,"cannot inspect directory entry")?
-            let secret = protected_name(item.name) || protected_name_parent
-            if st.kind == .File && st.nlink != 1 {
+            let kind = item.kind
+            if kind != .Dir && kind != .Symlink {
+                let st = inspect_stat(path,"cannot inspect directory entry")?
+                kind = st.kind
+                if kind == .File && st.nlink != 1 { roots.deny.push(path); continue }
+            }
+            if (protected_name_parent || protected_name(path[offset..path.len()].clone())) && !roots.exceptions.contains(path) && !has_child(path,roots.exceptions) {
+                if kind == .Symlink {
+                    let target = resolve_path(path,true)?
+                    if !target.is_empty() { roots.deny.push(target) }
+                }
                 roots.deny.push(path)
-            } else if secret && !roots.exceptions.contains(path) && !has_child(path,roots.exceptions) {
-                if st.kind == .Symlink { roots.deny.push(canonical(path)?) }
-                roots.deny.push(path)
-            } else if st.kind == .Dir { todo.push(path) }
+            } else if kind == .Dir { todo.push(path) }
         }
     }
 }
@@ -109,8 +136,12 @@ fn denied_path(s: str) -> str needs { Kernel, std.sys.Fs } fails { Invalid } {
             std.sys.IoError { kind, .. } => fail inspection_error("cannot inspect denied path",kind),
         }
         if exists {
+            if path == s {
+                let target = resolve_path(path,inspect_stat(path,"cannot inspect denied path")?.kind == .Symlink)?
+                if !target.is_empty() { return target }
+                path = std.path.parent(path) ?? fail Invalid { message: "no link parent" }
+            }
             let base = canonical(path)?
-            if path == s { return base }
             let tail = s[path.len()..s.len()].clone()
             if tail.split("/").contains("..") { fail Invalid { message: "ambiguous missing path" } }
             return std.path.normalize("$base$tail")
@@ -140,14 +171,28 @@ fn resolve(p: Policy, temp: str) -> Roots needs { Kernel, std.sys.Fs, std.sys.En
     if p.rw.is_empty() { r.rw.push(cwd.clone()) }
     let user = r.ro.clone()
     for path in r.rw { user.push(path.clone()) }
+    let scanned: Vec<str> = []
     for path in user {
-        if protected_name(path) && !r.exceptions.contains(path) { fail Invalid { message: "protected root" } }
+        if protected_name(path) && !r.exceptions.contains(path) { fail Invalid { message: "protected root $path" } }
         let st = inspect_stat(path,"cannot stat grant")?
-        if st.kind == .Dir { directory(path)?; inspect(path, mut r)? }
-        else if st.kind != .File || st.nlink != 1 || r.rw.contains(path) { fail Invalid { message: "writable roots must be directories" } }
+        if st.kind == .Dir {
+            directory(path)?
+            if !covered(path,scanned) && !under_other_root(path,user) {
+                inspect(path,mut r)?
+                scanned.push(path.clone())
+            }
+        } else if r.rw.contains(path) { fail Invalid { message: "--rw requires a directory at $path" } }
+        else if st.kind != .File || st.nlink != 1 { fail Invalid { message: "--ro requires a directory or single-link regular file at $path" } }
     }
     if !temp.is_empty() { r.rw.push(temp.clone()) }
-    for path in ["/usr","/bin","/sbin","/lib","/lib64","/System","/Library/Frameworks","/opt/homebrew","/etc/ssl","/etc/ld.so.cache","/dev/null","/dev/urandom","/dev/random","/dev/zero"] {
+    let system = ["/usr","/bin","/sbin","/lib","/lib64","/System","/Library/Frameworks","/opt/homebrew","/etc/ssl","/etc/ld.so.cache","/dev/null","/dev/urandom","/dev/random","/dev/zero"]
+    if std.os.target() is .Linux && p.network == "all" {
+        for name in ["/etc/hosts","/etc/resolv.conf","/etc/nsswitch.conf"] {
+            let real = resolve_path(name,true)?
+            if !real.is_empty() && !covered(real,r.system) { r.system.push(real) }
+        }
+    }
+    for path in system {
         if std.sys.Fs.exists(path) ?? false {
             let real = canonical(path)?
             if !covered(real,r.system) { r.system.push(real) }
@@ -192,6 +237,18 @@ test "stat preserves permission errors without exposing entry names" {
     }
 }
 test "secrets and examples" {
-    for s in [".env",".env.dev",".env.example",".aws",".gnupg",".ssh","host.key","cert.pem"] { assert protected_name(s) }
+    for s in [".kube/config",".docker/config.json",".config/gh/hosts.yml",".env",".env.dev",".env.example",".aws",".gnupg",".ssh","host.key","cert.pem"] { assert protected_name(s) }
     assert !protected_name("readme")
+}
+
+test "dangling denials preserve the link under a canonical parent" {
+    provide { std.sys.Host, Kernel } {
+        let tmp = std.r#test.TempDir.with_prefix("denied")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let path = tmp.path()
+        std.sys.Fs.symlink("missing","$path/.env")?
+        std.sys.Fs.symlink(path,"$path/alias")?
+        assert denied_path("$path/alias/.env")? == "$path/.env"
+        assert (try canonical("$path/.env")).is_err()
+    }
 }

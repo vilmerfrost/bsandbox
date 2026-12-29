@@ -12,5 +12,6 @@ timeout = "30s"
 env_clean = true
 keep_env = ["LANG"]
 private_tmp = true
-# Exact exceptions for existing regular files. An explicit deny still wins.
+# Repeat --allow-secret PATH to append existing single-link regular files.
+# Exceptions require a grant. An explicit deny still wins.
 allow_secret = []

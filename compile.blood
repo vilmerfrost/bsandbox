@@ -17,23 +17,29 @@ fn seatbelt(r: Roots, net: str) -> str {
     if net == "all" { s.push("(allow network*)\n") }
     if net == "localhost" { s.push("(allow network-outbound (remote ip \"localhost:*\"))\n") }
     for path in r.system { s.push("(allow file-read* file-map-executable (subpath ${quote(path)}))\n") }
+    if !covered("/dev/null",r.deny) && !covered("/dev/null",r.ro) { s.push("(allow file-write-data (literal \"/dev/null\"))\n") }
     for path in r.rw { s.push("(allow file-read* file-map-executable file-write* (subpath ${quote(path)}))\n") }
     for path in r.ro { s.push("(allow file-read* file-map-executable (subpath ${quote(path)}))\n") }
     for path in r.ro { s.push("(deny file-write* (subpath ${quote(path)}))\n") }
-    s.push("(deny file-read* file-map-executable file-write* (regex #\"/([.]ssh|[.]aws|[.]gnupg|[.]env[^/]*|[^/]*[.](key|pem))(/|$)\"))\n")
+    s.push("(deny file-read* file-map-executable file-write* (regex #\"/([.]ssh|[.]aws|[.]gnupg|[.]kube/config|[.]docker/config[.]json|[.]config/gh/hosts[.]yml|[.]env[^/]*|[^/]*[.](key|pem))(/|$)\"))\n")
     for path in r.exceptions {
-        if covered(path, r.rw) || covered(path, r.ro) {
+        if !covered(path,r.deny) && (covered(path, r.rw) || covered(path, r.ro)) {
             s.push("(allow file-read* (literal ${quote(path)}))\n")
             if covered(path, r.rw) && !covered(path, r.ro) { s.push("(allow file-write* (literal ${quote(path)}))\n") }
         }
     }
     let locked = Set.new<str>()
-    for path in r.deny {
+    let fences = r.deny.clone()
+    for path in r.ro { fences.push(path.clone()) }
+    for path in r.exceptions { if covered(path,r.ro) { fences.push(path.clone()) } }
+    for path in fences {
         let dir = std.path.parent(path) ?? ""
         while !dir.is_empty() && covered(dir,r.rw) {
             if locked.insert(dir.clone()) { s.push("(deny file-write-unlink (literal ${quote(dir)}))\n") }
             dir = std.path.parent(dir) ?? ""
         }
+    }
+    for path in r.deny {
         s.push("(deny file-read* file-map-executable file-write* process-exec (subpath ${quote(path)}))\n")
     }
     s
@@ -57,7 +63,8 @@ fn grant(mut plan: Plan, r: Roots, path: str, write: bool, depth: u64) needs { s
     if depth > 128 { fail Invalid { message: "too many nested exclusions" } }
     if covered(path, r.deny) { return }
     let rw = write && !covered(path, r.ro)
-    if !has_child(path, r.deny) && !(rw && has_child(path, r.ro)) {
+    let split_secret = rw && (r.split.contains(path) || has_child(path,r.split))
+    if !split_secret && !has_child(path, r.deny) && !(rw && has_child(path, r.ro)) {
         add_rule(mut plan, if rw { "W" } else { "R" }, path)
         return
     }
@@ -156,11 +163,12 @@ fn compile_plan(r: Roots, net: str, preview: bool) -> Plan needs { std.os.Libc }
     if preview {
         p.profile = "Landlock ABI >= 3\nR read, W read/write, C brokered create/list, L list, D deny\nseccomp x86_64 network=$net deny ptrace mount kexec_load bpf io_uring and privileged operations\n"
     }
-    for path in r.system { grant(mut p, r, path, false, 0)? }
+    for path in r.system { grant(mut p, r, path, path == "/dev/null", 0)? }
     for path in r.ro { grant(mut p, r, path, false, 0)? }
     for path in r.rw { grant(mut p, r, path, true, 0)? }
     for path in r.deny { add_rule(mut p, "D", path) }
     p.filter = seccomp(net, p.broker)
+    if net == "localhost" { p.broker = true }
     p.rules.push_byte(0)
     p
 }
@@ -180,4 +188,27 @@ test "Linux execution omits display text and keeps identical rules" {
 test "deny wins over exceptions" {
     let r = Roots { cwd: "/x", rw: ["/x"], deny: ["/x/.env"], exceptions: ["/x/.env"] }
     assert seatbelt(r, "none").ends_with("process-exec (subpath \"/x/.env\"))\n")
+}
+
+test "read-only exceptions lock writable ancestors and null writes stay narrow" {
+    let r = Roots { cwd: "/x", rw: ["/x"], ro: ["/x/a/b/file.pem"], exceptions: ["/x/a/b/file.pem"] }
+    let profile = seatbelt(r,"none")
+    for dir in ["/x","/x/a","/x/a/b"] { assert profile.contains("(deny file-write-unlink (literal ${quote(dir)}))") }
+    assert !profile.contains("(allow file-write* (literal \"/x/a/b/file.pem\"))")
+    assert profile.contains("(allow file-write-data (literal \"/dev/null\"))")
+}
+
+test "null and loopback grants follow effective policy" {
+    provide { std.os.Libc } {
+        let r = Roots { cwd: "/x", system: ["/dev/null"] }
+        let plain = compile_plan(r,"none",true)?
+        assert !plain.broker
+        if std.os.target() is .Linux {
+            assert plain.profile.contains("W \"/dev/null\"")
+            assert compile_plan(r,"localhost",true)?.broker
+        }
+        r.deny.push("/dev/null")
+        let denied = compile_plan(r,"all",true)?
+        assert !denied.profile.contains("W \"/dev/null\"") && !denied.profile.contains("allow file-write-data")
+    }
 }

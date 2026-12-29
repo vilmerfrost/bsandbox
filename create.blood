@@ -39,17 +39,26 @@ fn identity(fd: std.os.Fd) -> str needs { std.os.Libc } {
     "${std.sys.stat_dev(st)}:${std.sys.stat_ino(st)}"
 }
 
-fn offer(path: str, rules: [u8], mut ledger: [u8], flags: i32, mode: u32) -> i32 needs { std.os.Libc } {
-    if !path.starts_with("/") || path.ends_with("/") || path.len() > 4095 { return -1 }
+fn broker_path(raw: str) -> str {
+    if !raw.starts_with("/") || raw.ends_with("/") || raw.ends_with("/.") || raw.len() > 4095 { return "" }
+    if raw.split("/").contains("..") { return "" }
+    let path = std.path.normalize(raw)
+    if protected_name(path) || protected_name(std.path.parent(path) ?? "") { return "" }
+    path
+}
+
+fn offer(raw: str, rules: [u8], mut ledger: [u8], flags: i32, mode: u32) -> i32 needs { std.os.Libc } {
+    let path = broker_path(raw)
+    if path.is_empty() { return -1 }
     let parent = std.path.parent(path) ?? return -1
     if !split_parent(rules,parent,path) { return -1 }
     let leaf = path[parent.len()+1..path.len()].clone()
-    if leaf.is_empty() || leaf == "." || leaf == ".." || leaf.contains("/") || protected_name(leaf) { return -1 }
+    if leaf.is_empty() || leaf == "." || leaf == ".." || leaf.contains("/") { return -1 }
     // Only ordinary opens. Do not copy special flags, permission bits or a child pointer.
     if flags < 0 || (flags & 3) == 3 || (flags & 0x610000) != 0 { return -1 }
     let write = flags & 3
     let opts = write | (flags & std.os.O_APPEND) | 0x20000
-    let dir = std.os.open(parent,0x310000,0) ?? return -1
+    let dir = std.os.open(parent,0x230000,0) ?? return -1
     defer std.os.close_quiet(move dir)
     let used = std.bytes.find_byte(ledger,0,ledger.len(),0)
     if (flags & std.os.O_CREAT) != 0 && used + 48 < ledger.len() {
@@ -123,4 +132,12 @@ test "broker respects missing denials" {
     assert split_parent(rules,"/work","/work/out")
     assert !split_parent(rules,"/work","/work/hooks")
     assert !split_parent(rules,"/other","/other/out")
+}
+
+test "broker normalizes only harmless components and checks the whole name" {
+    assert broker_path("/work/./out") == "/work/out"
+    assert broker_path("/work//out") == "/work/out"
+    for raw in ["/work/../work/out","/work/out/.","/work/out/","/work/.ssh/new","/work/.kube/config","/work/.docker/config.json","/work/.config/gh/hosts.yml"] {
+        assert broker_path(raw).is_empty()
+    }
 }

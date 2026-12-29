@@ -13,7 +13,7 @@ bsandbox run --env-clean --timeout 2s -- /usr/bin/true
 ```
 
 Use `--help` alone or after `run`, `check`, `doctor` or `torture-check`.
-`bsandbox --version` prints `bsandbox 1.0.1`.
+`bsandbox --version` prints `bsandbox 1.0.2`.
 
 Build with Blood 0.0.26 and Clang. Use the checked-in dependency lock.
 
@@ -40,7 +40,7 @@ mkdir -p input output
 Use a flat TOML table. [example.toml](example.toml) lists all fields.
 The CLI appends to lists and overrides scalar settings. Unknown keys, wrong
 types, malformed input, unsupported flags and unresolved grants stop the run.
-Only `--ro`, `--rw`, `--deny` and `--keep-env` can repeat. Choose at most
+Only `--ro`, `--rw`, `--deny`, `--allow-secret` and `--keep-env` can repeat. Choose at most
 one network flag. A single CLI value still overrides the corresponding TOML value.
 Use `./` before a relative filename that starts with `--` or equals `-h`.
 
@@ -50,7 +50,7 @@ Use `./` before a relative filename that starts with `--` or equals `-h`.
 | `rw` | `--rw DIR` | Empty list grants the working directory. An explicit list replaces that default. |
 | `ro` | `--ro PATH` | Extra read-only directories or regular files. Read-only takes precedence over writable. |
 | `deny` | `--deny PATH` | Block a path and its descendants, including missing names. Overrides every grant. |
-| `allow_secret` | Policy only | Exact existing single-link files exempt from automatic protection inside a grant. |
+| `allow_secret` | `--allow-secret PATH` | Exact existing single-link files exempt from automatic protection inside a grant. |
 | `network` | `--no-net`, `--allow-localhost`, `--allow-net` | `"none"` by default, `"localhost"` for outbound loopback TCP, `"all"` for network access. |
 | `timeout` | `--timeout 500ms` | No deadline by default. Positive integer with `ms`, `s` or `m`, up to 24 hours. |
 | `env_clean` | `--env-clean` | False. When true, set a system PATH and discard other variables. |
@@ -62,6 +62,11 @@ Existing paths are canonicalized, including macOS temporary directory aliases.
 Spaces and quotes in paths are supported. Control characters such as newlines
 are rejected in policy values and resolved paths.
 The filesystem root cannot be a working directory or a user grant.
+Writable roots must be directories. A read-only file or secret exception must
+be a single-link regular file. For example, `--allow-secret .env.test` exempts
+one fixture within an existing grant. A read-only rule still prevents writes,
+and an explicit denial always wins. A protected or explicitly denied dangling
+symlink keeps its name in the deny list. Access errors still stop inspection.
 
 `check` and `run --dry-run` print the generated plan without launching a command.
 `--show-profile` is an alias for `--dry-run`. Use only one. Every `run`
@@ -70,13 +75,31 @@ belong to the child. Use `check` to preview without a command. Linux builds
 the printable plan only for previews. Use `--json` for machine-readable
 plans or diagnostics. A preview of private temporary storage uses a disposable path.
 
+`check --json` returns the `backend`, `cwd`, `network`, raw `profile`, resolved
+`rw`, `ro`, `deny` and `exceptions` lists, `timeout_ms` (zero for no deadline)
+and `broker`. The latter is true when Linux needs the broker for file creation
+or loopback connections. `doctor --json` reports the CLI `version`, inherited
+`restricted` status and `broker_available` alongside backend availability.
+The broker probe installs a notification filter and duplicates its listener
+through a pidfd. On macOS, `broker_available` is false because Seatbelt
+handles the rules directly.
+
 ## Results
 
 By default, the child inherits standard input, output and error. In JSON mode
 both child output streams go to stderr. Stdout carries one receipt with
 `exit_code`, `elapsed_ms`, `backend`, `timed_out` and `killed_signal`.
 Elapsed time includes policy compilation and execution. A signal number of zero
-means no terminating signal.
+means no terminating signal. If the supervisor receives SIGHUP, SIGINT or
+SIGTERM, it reports that original signal and returns 129, 130 or 143.
+After a private temp run, cleanup retries with owner access on directories
+without following symlinks. Any remaining failure warns on stderr and
+preserves the command status.
+
+In JSON mode, input, policy, setup and launch errors produce a single object
+with `error`, `exit_code`, `denied` and `restricted` on stdout. A command that
+itself returns 78, 126 or 127 still gets a normal receipt. Place `--json`
+before `--` to request this behavior.
 
 Normal exit codes pass through unchanged. Signal exits use 128 plus the signal.
 A timeout kills the process group and returns 124. Invalid input returns 2.
@@ -103,28 +126,38 @@ return 78. Check the outer policy and access to the requested roots.
 
 - macOS applies an in-memory Seatbelt profile before exec. The profile denies
   by default and includes path rules and a secret-name regular expression.
+  The profile blocks renaming writable ancestors of read-only and denied paths.
   Apple has deprecated the Seatbelt initialization API. Check support on each OS version.
 - Linux needs Landlock ABI 3 or newer, no-new-privileges, seccomp filters and
   `close_range`. The filter checks the syscall architecture and restricts
   tracing, mounts, process groups, module loading, BPF, io_uring and network operations.
   Loopback mode and file creation beside exclusions also require seccomp notifications,
   process memory reads and pidfd descriptor duplication by the parent.
+  A blocking loopback connect waits for completion or the command deadline.
+  Linux waits for child exit on a pidfd and macOS uses a kqueue process event.
 - [Landlock grants accumulate](https://docs.kernel.org/userspace-api/landlock.html).
   At an ancestor of an exclusion the compiler grants directory listing and handles
   siblings separately. At these split directories, a supervisor can create ordinary
   files exclusively and [pass their descriptors](https://man7.org/linux/man-pages/man2/seccomp_unotify.2.html)
   for `openat`. Reopens require a recorded device and inode. The record buffer is
-  64 KiB per invocation. Directory creation, removal, renames and alternative open
+  64 KiB per invocation. The broker normalizes `./` and repeated separators,
+  rejects parent traversal and checks the full credential path. Reads with
+  an empty record buffer go straight to Landlock unless they request creation.
+  Directory creation, removal, renames and alternative open
   APIs can be more restrictive there. Use a separate output directory for builds.
 - The pinned bsafe policy checks the names in user-granted trees at launch.
   It protects existing credentials, including `.ssh`, `.aws`, `.gnupg`,
-  `.env*`, `*.key` and `*.pem`. Multiply linked files are excluded.
+  `.env*`, `*.key`, `*.pem`, `.kube/config`, `.docker/config.json` and
+  `.config/gh/hosts.yml`. Multiply linked files are excluded.
   Linux rules cover the initial tree. New names in unrestricted writable subtrees
   do not trigger a new scan. Keep other writers out of the tree during setup and execution.
   Explicitly deny sensitive paths that may appear later.
 - Installed runtime trees are trusted read-only inputs. These include available
   system binaries, libraries, frameworks, Homebrew, certificate stores and selected
-  devices. Use `check` to inspect the exact list. Keep credentials out of these trees.
+  devices. Both platforms permit redirection to `/dev/null` unless denied.
+  With `--allow-net`, Linux includes the available resolver files `/etc/hosts`,
+  `/etc/resolv.conf` and `/etc/nsswitch.conf` for reading.
+  Use `check` to inspect the exact list. Keep credentials out of these trees.
 - The parent closes extra inherited descriptors in the child. Treat standard streams,
   the environment, network services you enable and all writable code as capabilities.
   Use `--env-clean` to avoid passing credentials. The sandbox does not virtualize
@@ -153,13 +186,15 @@ blood lint
 blood test
 blood build --release
 ./bsandbox torture-check --all
-bsynth scan --repo .
+bsynth scan --repo . --json
 ```
 
 The torture suite checks CLI output and exit codes, quoted paths through symlinks,
 inherited descriptor cleanup, blocked nested inspection and setup, secret-file
-denials, kernel errno values, a live loopback listener and
-timeout cleanup in disposable fixtures. It measures 20 launches each
+denials, ancestor renames, JSON diagnostics, kernel errno values, a live
+loopback listener, supervisor signals, private temp and timeout cleanup in
+disposable fixtures. A one-second idle wait checks for fewer than 400 context
+switches to catch millisecond polling. The suite measures 20 launches each
 of the version command, bare `/usr/bin/true` and sandboxed `/usr/bin/true` in
 an empty directory. Overhead is the difference of the last two means. Seatbelt
 initialization and filesystem scanning can exceed 1 ms. Larger grants cost more.

@@ -96,7 +96,7 @@ fn parse(a: Vec<str>) -> Request needs { std.sys.Fs } fails { Invalid } {
         if i >= a.len() { break }
         let k = a[i].clone()
         if k == "--" && a[0] == "run" { r.args = a.slice(i+1, a.len()); break }
-        let list = one_of(["--ro","--rw","--deny","--keep-env"],k)
+        let list = one_of(["--ro","--rw","--deny","--allow-secret","--keep-env"],k)
         let net = one_of(["--no-net","--allow-net","--allow-localhost"],k)
         if !list && !seen.insert(k.clone()) { fail Invalid { message: "repeated flag $k" } }
         if net {
@@ -121,7 +121,10 @@ fn parse(a: Vec<str>) -> Request needs { std.sys.Fs } fails { Invalid } {
             }
             if k == "--policy" {
                 let file = std.json.encode(a[i+1])
-                let s = std.sys.Fs.read_text(a[i+1]) ?? fail Invalid { message: "cannot read --policy $file as UTF-8" }
+                let s = try { std.sys.Fs.read_text(a[i+1])? } catch {
+                    std.sys.IoError { kind, .. } => fail inspection_error("cannot read --policy $file",kind),
+                    std.Malformed { .. } => fail Invalid { message: "--policy $file is not valid UTF-8" },
+                }
                 r.policy = try { parse_policy(s)? } catch {
                     Invalid { message, .. } => fail Invalid { message: "--policy $file: $message" },
                 }
@@ -212,5 +215,14 @@ test "only check can omit the target" {
         assert (try parse(["run","--show-profile","--",""])).is_err()
         assert (try parse(["run","--timeout","--","true"])).is_err()
         assert (try parse(["check","--cwd",""])).is_err()
+    }
+}
+
+test "allow-secret appends to policy and rejects a missing path" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("test.toml","allow_secret=['a']")?
+        let r = parse(["check","--allow-secret","b","--policy","test.toml","--allow-secret","c"])?
+        assert r.policy.allow_secret.len() == 3 && r.policy.allow_secret[0] == "a" && r.policy.allow_secret[2] == "c"
+        assert (try parse(["check","--allow-secret"])).is_err()
     }
 }
