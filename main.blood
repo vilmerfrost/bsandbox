@@ -1,9 +1,10 @@
 namespace bsandbox
 
 extern service Kernel {
-    fn path(@ptr s: [u8], mut buf: [u8]) -> u64 = "bs_path"
+    fn path(@ptr s: [u8], mut buf: [u8]) -> i64 fails { std.os.Errno } = "bs_path"
+    fn restricted() -> i32 = "bs_restricted"
     fn info(mut buf: [u8], mut abi: i32, mut sec: i32) -> u64 = "bs_info"
-    fn run(data: [u8], rules: [u8], filter: [u8], ms: u64, flags: i32, mut signal: i32, mut timed: i32) -> i32 = "bs_run"
+    fn run(data: [u8], rules: [u8], filter: [u8], ms: u64, flags: i32, mut signal: i32, mut timed: i32, @ptr denial: [u8]) -> i32 = "bs_run"
     fn sockname(fd: i32, @ptr mut addr: [u8], mut len: u32) -> i32 = "getsockname"
 }
 
@@ -19,7 +20,7 @@ fn help() -> str {
     r#"Use this instead of raw sandbox-exec / uncontained commands
   bsandbox run --env-clean --timeout 2s -- /usr/bin/true
 
-bsandbox 1.0.0
+bsandbox 1.0.1
   bsandbox run [OPTIONS] -- COMMAND [ARG...]
   bsandbox check [OPTIONS]
   bsandbox doctor [--json]
@@ -43,7 +44,8 @@ Run and check options (use each once unless marked repeatable)
 
 Exit codes
   0 success, 1 failed torture checks, 2 invalid input
-  78 isolation unavailable or BSANDBOX_OFF=1 (refuses execution)
+  78 isolation unavailable, nested sandbox blocked or BSANDBOX_OFF=1
+  No command runs if inspection or sandbox setup fails.
   124 timeout, 126 cannot execute, 127 command not found
   Child exits pass through. Signals return 128 plus the signal number."#
 }
@@ -52,6 +54,13 @@ Exit codes
 struct Report {
     os: str, arch: str, kernel: str, backend: str, landlock_abi: i32,
     seccomp: bool, seatbelt: bool, available: bool,
+}
+
+// Capture inherited restrictions before the child sets its own NoNewPrivs.
+// The hint only changes diagnostics after an actual permission denial.
+fn refusal(restricted: bool) -> str {
+    if restricted { "bsandbox: already running inside an OS sandbox (nested sandboxing is blocked by the kernel)" }
+    else { "bsandbox: permission denied (an OS sandbox may be blocking nested sandboxing)" }
 }
 
 fn doctor(json: bool) -> u8 needs { Kernel, std.sys.Stdio } fails { std.sys.IoError } {
@@ -67,7 +76,8 @@ fn doctor(json: bool) -> u8 needs { Kernel, std.sys.Stdio } fails { std.sys.IoEr
     mut_data.push_byte(0)
     let sig: i32 = 0
     let timeout: i32 = 0
-    let ok = Kernel.run(mut_data, rules, seccomp("none", false), 0, 0, mut sig, mut timeout) == 0
+    let denial = cstring(refusal(Kernel.restricted() != 0))
+    let ok = Kernel.run(mut_data, rules, seccomp("none", false), 0, 0, mut sig, mut timeout, denial) == 0
     let report = Report {
         os: if mac { "macos" } else { "linux" }, arch: if mac { "arm64" } else { "x86_64" },
         kernel: version.clone(), backend: backend(), landlock_abi: abi, seccomp: sec == 1, seatbelt: mac && ok, available: ok,
@@ -77,6 +87,7 @@ fn doctor(json: bool) -> u8 needs { Kernel, std.sys.Stdio } fails { std.sys.IoEr
     if ok { 0 } else { 78 }
 }
 
+// bs_run consumes NUL-terminated cwd, TMPDIR, environment, then argv.
 fn payload(r: Request, cwd: str, tmp: str) -> std.bytes.Bytes needs { std.sys.Env } {
     let b = cstring(cwd)
     b.push_str(tmp)
@@ -122,7 +133,8 @@ fn execute(r: Request, tmp: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sy
     if r.json { flags = flags + 1 }
     if r.policy.clean { flags = flags + 2 }
     if std.os.target() is .Linux && (plan.broker || r.policy.network == "localhost") { flags = flags + 4 }
-    let code = Kernel.run(payload(r, roots.cwd, tmp), plan.rules, plan.filter, r.policy.timeout, flags, mut sig, mut timed)
+    let denial = cstring(refusal(Kernel.restricted() != 0))
+    let code = Kernel.run(payload(r, roots.cwd, tmp), plan.rules, plan.filter, r.policy.timeout, flags, mut sig, mut timed, denial)
     if r.json {
         let elapsed = (std.perf.now_ns()-start).to_f64() / 1000000.0
         output(std.json.encode(Receipt { exit_code: code, elapsed_ms: elapsed, backend: backend(), timed_out: timed != 0, killed_signal: sig }))?
@@ -134,7 +146,7 @@ fn dispatch(a: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, s
     if a.is_empty() { fail Invalid { message: "missing subcommand" } }
     if one_of(["--help","-h","--version"],a[0]) {
         if a.len() > 1 { fail Invalid { message: "unexpected argument ${std.json.encode(a[1])} after ${a[0]}" } }
-        output(if a[0] == "--version" { "bsandbox 1.0.0" } else { help() })?
+        output(if a[0] == "--version" { "bsandbox 1.0.1" } else { help() })?
         return 0
     }
     if !one_of(["run","check","doctor","torture-check","__probe"],a[0]) {
@@ -180,6 +192,12 @@ layer CountStdout(total: std.sync.Atomic<u64>): std.sys.Stdio needs { std.sys.St
     ..
 }
 
+test "a permission denial alone does not prove nesting" {
+    assert refusal(false).contains("permission denied")
+    assert !refusal(false).contains("already running")
+    assert refusal(true).contains("already running inside an OS sandbox")
+}
+
 test "telemetry uses only known command labels" {
     assert telemetry_command("run") == "run"
     assert telemetry_command("--help") == "help"
@@ -208,7 +226,13 @@ fn measured_cli(args: Vec<std.bytes.Bytes>, out: std.sync.Atomic<u64>) -> u8
             for word in args { a.push(word.to_str() ?? fail Invalid { message: "non-UTF-8 argument" }) }
             dispatch(a)?
         } catch {
-            Invalid { message } => { std.sys.Stdio.eprintln("bsandbox: $message\nTry bsandbox run -- /usr/bin/true"); 2 },
+            Invalid { message, denied } => {
+                if denied {
+                    let restricted = Kernel.restricted() != 0
+                    std.sys.Stdio.eprintln("${refusal(restricted)}\nbsandbox: $message (permission denied)")
+                    if restricted { 78 } else { 2 }
+                } else { std.sys.Stdio.eprintln("bsandbox: $message\nTry bsandbox run -- /usr/bin/true"); 2 }
+            },
             std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("bsandbox: I/O failed at $path"); 78 },
         }
     }

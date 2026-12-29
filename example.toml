@@ -1,5 +1,6 @@
 # Preview with bsandbox check --policy example.toml
 # Run with bsandbox run --policy example.toml -- /usr/bin/true
+# If an outer sandbox blocks inspection or setup, the command never starts.
 # Resolve paths from the command's working directory.
 cwd = "."
 rw = ["."]

@@ -28,7 +28,7 @@ fn status(o: std.sys.Output) -> u8 {
 }
 
 fn trial(mut suite: Suite, label: str, args: Vec<str>, expected: u8, contains: str) needs { std.sys.Env, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
-    let o = invoke(args, expected == 78)?
+    let o = invoke(args, false)?
     let ok = status(o) == expected && o.stdout.contains(contains)
     record(mut suite, label, ok, "${status(o)} ${o.stdout} ${o.stderr}")?
 }
@@ -73,14 +73,14 @@ fn usage_error(mut s: Suite, args: Vec<str>, bad: str) needs { std.sys.Env, std.
 
 fn cli_contract(mut s: Suite, exe: str) needs { std.sys.Env, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
     let version = invoke([exe.clone(),"--version"],false)?
-    record(mut s,"version",status(version) == 0 && version.stdout == "bsandbox 1.0.0\n" && version.stderr.is_empty(),version.stdout)?
+    record(mut s,"version",status(version) == 0 && version.stdout == "bsandbox 1.0.1\n" && version.stderr.is_empty(),version.stdout)?
     for cmd in ["","run","check","doctor","torture-check"] {
         let a: Vec<str> = [exe.clone()]
         if !cmd.is_empty() { a.push(cmd.clone()) }
         a.push("--help")
         let o = invoke(a,false)?
         let ok = status(o) == 0 && o.stderr.is_empty() && o.stdout.starts_with("Use this instead of raw sandbox-exec / uncontained commands\n  bsandbox run --env-clean --timeout 2s -- /usr/bin/true\n")
-            && o.stdout.contains("Exit codes") && o.stdout.contains("BSANDBOX_OFF=1")
+            && o.stdout.contains("Exit codes") && o.stdout.contains("BSANDBOX_OFF=1") && o.stdout.contains("nested sandbox")
         record(mut s,"$cmd --help",ok,o.stderr)?
     }
     usage_error(mut s,[exe.clone()],"missing subcommand")?
@@ -101,6 +101,36 @@ fn cli_contract(mut s: Suite, exe: str) needs { std.sys.Env, std.sys.Process, st
     usage_error(mut s,[exe.clone(),"run","--dry-run"],"-- COMMAND")?
 }
 
+fn nested_runs(mut s: Suite, exe: str, tmp: str) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let dir = "$tmp/nested"
+    std.sys.Fs.make_dir_all(dir)?
+    let message = "bsandbox: already running inside an OS sandbox (nested sandboxing is blocked by the kernel)"
+    // The marker must be writable and the inner binary executable in the outer sandbox.
+    let outer: Vec<str> = [exe.clone(),"run","--cwd",dir.clone(),"--env-clean","--ro",exe.clone()]
+    let control = outer.clone()
+    for arg in ["--","/bin/sh","-c","echo ok > control && exec \"$1\" --version","sh",exe.clone()] { control.push(arg.clone()) }
+    trial(mut s,"outer sandbox allows marker and CLI",control,0,"bsandbox 1.0.1")?
+    for deny in [false,true] {
+        let a = outer.clone()
+        for arg in ["--",exe.clone(),"run"] { a.push(arg.clone()) }
+        // A sibling outside the grant inherits no directory listing rights.
+        if deny {
+            std.sys.Fs.make_dir_all("$tmp/blocked")?
+            a.push("--ro")
+            a.push("$tmp/blocked")
+        }
+        for arg in ["--","/bin/sh","-c","echo ran > escaped; echo ran"] { a.push(arg.clone()) }
+        let o = invoke(a,false)?
+        let detail = o.stderr.trim()
+        let reason = if deny { detail.starts_with(message) && detail.contains("cannot list") && detail.contains("permission denied") } else { detail == message }
+        let ok = status(o) == 78 && reason && o.stdout.is_empty() && !std.sys.Fs.exists("$dir/escaped")?
+        record(mut s,if deny { "nested inspection denied" } else { "nested setup denied" },ok,"${status(o)} $detail ${o.stdout}")?
+    }
+    usage_error(mut s,[exe.clone(),"check","--cwd","$dir/missing"],"cannot resolve path")?
+    let exit = invoke([exe.clone(),"run","--cwd",dir.clone(),"--","/bin/sh","-c","exit 78"],false)?
+    record(mut s,"child exit 78 stays silent",status(exit)==78 && exit.stderr.is_empty(),exit.stderr)?
+}
+
 fn torture() -> u8 needs { Kernel, std.os.Libc, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     let tmp = std.r#test.TempDir.with_prefix("bsandbox-test")?
     defer std.r#test.TempDir.close(move tmp)?
@@ -108,6 +138,7 @@ fn torture() -> u8 needs { Kernel, std.os.Libc, std.sys.Process, std.sys.Env, st
     let exe = std.sys.Process.self_path()?
     let s = Suite {}
     cli_contract(mut s,exe)?
+    nested_runs(mut s,exe,d)?
     let quoted = "$d/quoted \"directory\""
     std.sys.Fs.make_dir_all(quoted)?
     std.sys.Fs.symlink(quoted,"$d/alias")?
@@ -141,7 +172,8 @@ fn torture() -> u8 needs { Kernel, std.os.Libc, std.sys.Process, std.sys.Env, st
         trial(mut s,"exit $code",[exe.clone(),"run","--cwd",d.clone(),"--","/bin/sh","-c","exit $code"],code,"")?
     }
     trial(mut s,"clean environment",[exe.clone(),"run","--cwd",d.clone(),"--env-clean","--keep-env","RETAIN","--","/bin/sh","-c",r#"test -z "$SAMPLE" && test "$RETAIN" = kept"#],0,"")?
-    trial(mut s,"kill switch",[exe.clone(),"run","--","/usr/bin/true"],78,"")?
+    let off = invoke([exe.clone(),"run","--","/usr/bin/true"],true)?
+    record(mut s,"kill switch",status(off) == 78 && off.stderr.contains("BSANDBOX_OFF"),off.stderr)?
     std.sys.write_text("$d/bad.toml","rw = [")?
     usage_error(mut s,[exe.clone(),"run","--policy","$d/bad.toml","--","/usr/bin/true"],"bad.toml")?
     usage_error(mut s,[exe.clone(),"check","--policy","$d/permit.toml","--policy","$d/permit.toml"],"repeated flag --policy")?

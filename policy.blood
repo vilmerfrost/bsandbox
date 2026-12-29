@@ -1,6 +1,6 @@
 namespace bsandbox
 
-struct Invalid { message: str }
+struct Invalid { message: str, denied: bool = false }
 struct Policy {
     ro: Vec<str> = [],
     rw: Vec<str> = [],
@@ -123,7 +123,7 @@ fn parse(a: Vec<str>) -> Request needs { std.sys.Fs } fails { Invalid } {
                 let file = std.json.encode(a[i+1])
                 let s = std.sys.Fs.read_text(a[i+1]) ?? fail Invalid { message: "cannot read --policy $file as UTF-8" }
                 r.policy = try { parse_policy(s)? } catch {
-                    Invalid { message } => fail Invalid { message: "--policy $file: $message" },
+                    Invalid { message, .. } => fail Invalid { message: "--policy $file: $message" },
                 }
             } else {
                 pairs.push(k.clone())
@@ -143,7 +143,7 @@ fn parse(a: Vec<str>) -> Request needs { std.sys.Fs } fails { Invalid } {
         else if k == "--allow-localhost" { r.policy.network = "localhost" }
         else {
             try { value(mut r.policy, k[2..k.len()].clone().replace("-", "_"), pairs[j+1])? } catch {
-                Invalid { message } => fail Invalid { message: "$k ${std.json.encode(pairs[j+1])}: $message" },
+                Invalid { message, .. } => fail Invalid { message: "$k ${std.json.encode(pairs[j+1])}: $message" },
             }
         }
         continue(j+2)

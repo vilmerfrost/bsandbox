@@ -11,6 +11,10 @@ the affected symbols and `blood map --hotspots`.
   denials across canonicalization, parent grants, secret exceptions and brokered opens.
 - Keep fixtures disposable. Count a negative probe only when the program reports
   EPERM or EACCES. A failed launch cannot prove enforcement.
+- For 1.0.1, keep permission errors distinct from missing or invalid entries.
+  Use inherited restrictions only to explain a denial. Test nested inspection
+  and setup with the kill switch off. Require exit 78 and no command marker.
+  Accept a racing child setpgid EPERM only after verifying its group ID equals its PID.
 - Update the README, example, CLI help and relevant comments with behavior changes.
   Keep credentials, personal paths and private identifiers out of the repository.
   Leave the license unchanged.

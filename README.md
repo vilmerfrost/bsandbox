@@ -13,7 +13,7 @@ bsandbox run --env-clean --timeout 2s -- /usr/bin/true
 ```
 
 Use `--help` alone or after `run`, `check`, `doctor` or `torture-check`.
-`bsandbox --version` prints `bsandbox 1.0.0`.
+`bsandbox --version` prints `bsandbox 1.0.1`.
 
 Build with Blood 0.0.26 and Clang. Use the checked-in dependency lock.
 
@@ -84,7 +84,20 @@ Usage errors identify the offending input on stderr and show a valid example.
 Help and version return 0. Failed torture checks return 1.
 An unavailable backend or `BSANDBOX_OFF=1` refuses execution with 78.
 Execution failures return 126 or 127. Use `doctor --json` to test enforcement
-in the current environment. A nested Seatbelt refusal also returns 78.
+in the current environment.
+
+If an outer sandbox blocks inspection or setup, the command never starts.
+With an active Seatbelt profile or both inherited Linux `NoNewPrivs` and
+seccomp, a permission denial returns 78 and reports this on stderr.
+
+```text
+bsandbox: already running inside an OS sandbox (nested sandboxing is blocked by the kernel)
+```
+
+These indicators alone do not reject a run. Without them, a denied inspection
+reports a permissions error and a possible sandbox restriction (exit 2).
+Missing or invalid entries remain input errors (exit 2). Setup failures always
+return 78. Check the outer policy and access to the requested roots.
 
 ## Enforcement and limits
 
@@ -144,7 +157,8 @@ bsynth scan --repo .
 ```
 
 The torture suite checks CLI output and exit codes, quoted paths through symlinks,
-inherited descriptor cleanup, kernel errno values, a live loopback listener and
+inherited descriptor cleanup, blocked nested inspection and setup, secret-file
+denials, kernel errno values, a live loopback listener and
 timeout cleanup in disposable fixtures. It measures 20 launches each
 of the version command, bare `/usr/bin/true` and sandboxed `/usr/bin/true` in
 an empty directory. Overhead is the difference of the last two means. Seatbelt

@@ -18,8 +18,10 @@ fn cstring(s: str) -> std.bytes.Bytes {
 
 fn canonical(s: str) -> str needs { Kernel } fails { Invalid } {
     let b = Vec.filled<u8>(4096, 0)
-    let n = Kernel.path(cstring(s), mut b)
-    if n == 0 { fail Invalid { message: "cannot resolve path $s" } }
+    let len = try { Kernel.path(cstring(s), mut b)? } catch {
+        std.os.Errno { code } => fail path_error("cannot resolve path $s",code),
+    }
+    let n = len.to_u64()
     let path = std.text.from_utf8_slice(b[0..n]) ?? fail Invalid { message: "non-UTF-8 path" }
     for c in path.chars() {
         if c < 32 || c == 127 { fail Invalid { message: "control character in path" } }
@@ -54,8 +56,25 @@ fn protected_name(s: str) -> bool {
     false
 }
 
+fn path_error(message: str, code: i32) -> Invalid {
+    Invalid { message: message.clone(), denied: code == std.os.EPERM || code == std.os.EACCES }
+}
+
+fn inspection_error(message: str, kind: std.sys.IoKind) -> Invalid {
+    if kind == .NotFound { return Invalid { message: "$message (not found)" } }
+    Invalid { message: message.clone(), denied: kind == .NotPermitted || kind == .Denied }
+}
+
+fn inspect_stat(path: str, message: str) -> std.sys.Stat needs { std.sys.Fs } fails { Invalid } {
+    try { std.sys.Fs.stat(path)? } catch {
+        std.sys.IoError { kind, .. } => fail inspection_error(message,kind),
+    }
+}
+
 fn entries(path: str) -> Vec<std.sys.DirEntry> needs { std.os.Libc } fails { Invalid } {
-    let d = std.os.list_dir_lossless(path) ?? fail Invalid { message: "cannot list $path" }
+    let d = try { std.os.list_dir_lossless(path)? } catch {
+        std.os.Errno { code } => fail path_error("cannot list $path",code),
+    }
     if !d.invalid.is_empty() { fail Invalid { message: "non-UTF-8 file name under $path" } }
     d.entries
 }
@@ -70,7 +89,7 @@ fn inspect(root: str, mut roots: Roots) needs { Kernel, std.sys.Fs, std.os.Libc 
         for item in entries(dir)? {
             let path = std.path.join(dir, item.name)
             // A second name could be a denied file outside the walk. Never grant that inode.
-            let st = std.sys.Fs.stat(path) ?? fail Invalid { message: "cannot inspect entry" }
+            let st = inspect_stat(path,"cannot inspect directory entry")?
             let secret = protected_name(item.name) || protected_name_parent
             if st.kind == .File && st.nlink != 1 {
                 roots.deny.push(path)
@@ -86,7 +105,10 @@ fn inspect(root: str, mut roots: Roots) needs { Kernel, std.sys.Fs, std.os.Libc 
 fn denied_path(s: str) -> str needs { Kernel, std.sys.Fs } fails { Invalid } {
     let path = s.clone()
     loop {
-        if (std.sys.Fs.exists(path) ?? fail Invalid { message: "cannot inspect denied path" }) {
+        let exists = try { std.sys.Fs.exists(path)? } catch {
+            std.sys.IoError { kind, .. } => fail inspection_error("cannot inspect denied path",kind),
+        }
+        if exists {
             let base = canonical(path)?
             if path == s { return base }
             let tail = s[path.len()..s.len()].clone()
@@ -98,7 +120,7 @@ fn denied_path(s: str) -> str needs { Kernel, std.sys.Fs } fails { Invalid } {
 }
 
 fn directory(path: str) needs { std.sys.Fs } fails { Invalid } {
-    let st = std.sys.Fs.stat(path) ?? fail Invalid { message: "cannot stat $path" }
+    let st = inspect_stat(path,"cannot stat $path")?
     if st.kind != .Dir || path == "/" { fail Invalid { message: "expected a non-root directory at $path" } }
 }
 
@@ -109,7 +131,7 @@ fn resolve(p: Policy, temp: str) -> Roots needs { Kernel, std.sys.Fs, std.sys.En
     for name in p.deny { r.deny.push(denied_path(expand(cwd, name)?)?) }
     for name in p.allow_secret {
         let path = canonical(expand(cwd,name)?)?
-        let st = std.sys.Fs.stat(path) ?? fail Invalid { message: "cannot inspect exception" }
+        let st = inspect_stat(path,"cannot inspect exception")?
         if st.kind != .File || st.nlink != 1 { fail Invalid { message: "allow_secret needs a single-link regular file" } }
         r.exceptions.push(path)
     }
@@ -120,7 +142,7 @@ fn resolve(p: Policy, temp: str) -> Roots needs { Kernel, std.sys.Fs, std.sys.En
     for path in r.rw { user.push(path.clone()) }
     for path in user {
         if protected_name(path) && !r.exceptions.contains(path) { fail Invalid { message: "protected root" } }
-        let st = std.sys.Fs.stat(path) ?? fail Invalid { message: "cannot stat grant" }
+        let st = inspect_stat(path,"cannot stat grant")?
         if st.kind == .Dir { directory(path)?; inspect(path, mut r)? }
         else if st.kind != .File || st.nlink != 1 || r.rw.contains(path) { fail Invalid { message: "writable roots must be directories" } }
     }
@@ -139,6 +161,35 @@ fn resolve(p: Policy, temp: str) -> Roots needs { Kernel, std.sys.Fs, std.sys.En
 
 test "component boundaries" {
     assert under("/a/b", "/a") && !under("/ab", "/a")
+}
+test "only access errors identify a denied inspection" {
+    assert inspection_error("entry",.Denied).denied
+    assert inspection_error("entry",.NotPermitted).denied
+    assert !inspection_error("entry",.Invalid).denied
+    assert !inspection_error("entry",.Other { code: 5 }).denied
+    assert !inspection_error("entry",.NotFound).denied
+    assert inspection_error("entry",.NotFound).message.contains("not found")
+    assert path_error("list",std.os.EPERM).denied && path_error("resolve",std.os.EACCES).denied
+    assert !path_error("resolve",std.os.ENOENT).denied
+}
+layer DenyStat(reason: std.sys.IoKind): std.sys.Fs needs { std.sys.Fs } {
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        fail std.sys.IoError { path: path.clone(), kind: reason }
+    }
+    ..
+}
+
+test "stat preserves permission errors without exposing entry names" {
+    provide { std.sys.MemFs } {
+        for reason in [std.sys.IoKind.Denied,std.sys.IoKind.NotPermitted,std.sys.IoKind.NotFound,std.sys.IoKind.Invalid] {
+            provide { DenyStat(reason) } {
+                let result = try { inspect_stat("private-name","cannot inspect directory entry")?; false } catch {
+                    Invalid { message, denied } => !message.contains("private-name") && denied == (reason == .Denied || reason == .NotPermitted),
+                }
+                assert result
+            }
+        }
+    }
 }
 test "secrets and examples" {
     for s in [".env",".env.dev",".env.example",".aws",".gnupg",".ssh","host.key","cert.pem"] { assert protected_name(s) }

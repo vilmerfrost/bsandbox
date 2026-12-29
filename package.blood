@@ -1,5 +1,6 @@
 Package {
     name: "bsandbox"
+    version: "1.0.1"
     entry: "bsandbox.main"
     deps: [
         Dep {
