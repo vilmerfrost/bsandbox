@@ -1,0 +1,169 @@
+namespace bsandbox
+
+struct Plan {
+    profile: str = "",
+    rules: std.bytes.Bytes = std.bytes.Bytes.new(),
+    broker: bool = false,
+    filter: std.bytes.Bytes = std.bytes.Bytes.new(),
+}
+
+fn quote(s: str) -> str {
+    let escaped = s.replace("\\", "\\\\").replace("\"", "\\\"")
+    "\"$escaped\""
+}
+
+fn seatbelt(r: Roots, net: str) -> str {
+    let s = "(version 1)\n(deny default)\n(allow process-exec process-fork sysctl-read file-read-metadata)\n(allow file-read* (literal \"/\"))\n"
+    if net == "all" { s.push("(allow network*)\n") }
+    if net == "localhost" { s.push("(allow network-outbound (remote ip \"localhost:*\"))\n") }
+    for path in r.system { s.push("(allow file-read* file-map-executable (subpath ${quote(path)}))\n") }
+    for path in r.rw { s.push("(allow file-read* file-map-executable file-write* (subpath ${quote(path)}))\n") }
+    for path in r.ro { s.push("(allow file-read* file-map-executable (subpath ${quote(path)}))\n") }
+    for path in r.ro { s.push("(deny file-write* (subpath ${quote(path)}))\n") }
+    s.push("(deny file-read* file-map-executable file-write* (regex #\"/([.]ssh|[.]aws|[.]gnupg|[.]env[^/]*|[^/]*[.](key|pem))(/|$)\"))\n")
+    for path in r.exceptions {
+        if covered(path, r.rw) || covered(path, r.ro) {
+            s.push("(allow file-read* (literal ${quote(path)}))\n")
+            if covered(path, r.rw) && !covered(path, r.ro) { s.push("(allow file-write* (literal ${quote(path)}))\n") }
+        }
+    }
+    let locked = Set.new<str>()
+    for path in r.deny {
+        let dir = std.path.parent(path) ?? ""
+        while !dir.is_empty() && covered(dir,r.rw) {
+            if locked.insert(dir.clone()) { s.push("(deny file-write-unlink (literal ${quote(dir)}))\n") }
+            dir = std.path.parent(dir) ?? ""
+        }
+        s.push("(deny file-read* file-map-executable file-write* process-exec (subpath ${quote(path)}))\n")
+    }
+    s
+}
+
+fn has_child(top: str, paths: Vec<str>) -> bool {
+    for s in paths { if s != top && under(s, top) { return true } }
+    false
+}
+
+fn add_rule(mut plan: Plan, mode: str, path: str) {
+    plan.rules.push_str(mode)
+    plan.rules.push_str(path)
+    plan.rules.push_byte(0)
+    plan.profile.push("$mode ${quote(path)}\n")
+}
+
+// Landlock grants accumulate. Split ancestors of exclusions into independent siblings.
+fn grant(mut plan: Plan, r: Roots, path: str, write: bool, depth: u64) needs { std.os.Libc } fails { Invalid } {
+    if depth > 128 { fail Invalid { message: "too many nested exclusions" } }
+    if covered(path, r.deny) { return }
+    let rw = write && !covered(path, r.ro)
+    if !has_child(path, r.deny) && !(rw && has_child(path, r.ro)) {
+        add_rule(mut plan, if rw { "W" } else { "R" }, path)
+        return
+    }
+    if rw { plan.broker = true }
+    add_rule(mut plan, if rw { "C" } else { "L" }, path)
+    for e in entries(path)? {
+        if e.kind != .Symlink {
+            grant(mut plan, r, std.path.join(path, e.name), rw, depth + 1)?
+        }
+    }
+}
+
+// Classic BPF, Linux x86-64. Each instruction is code, jt, jf, k.
+fn ins(mut b: std.bytes.Bytes, code: u16, yes: u8, no: u8, k: u32) {
+    b.push_u16_le(code)
+    b.push_byte(yes)
+    b.push_byte(no)
+    b.push_u32_le(k)
+}
+
+fn reject(mut b: std.bytes.Bytes, nr: u32, action: u32) {
+    ins(mut b, 0x15, 0, 1, nr)
+    ins(mut b, 6, 0, 0, action)
+}
+
+fn seccomp(net: str, files: bool) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    let deny: u32 = 0x50001
+    ins(mut b, 0x20, 0, 0, 4)
+    ins(mut b, 0x15, 1, 0, 0xc000003e)
+    ins(mut b, 6, 0, 0, 0x80000000)
+    ins(mut b, 0x20, 0, 0, 0)
+    // Reject x32, legacy aliases and unknown future syscalls.
+    ins(mut b, 0x35, 0, 1, 462)
+    ins(mut b, 6, 0, 0, deny)
+    let blocked: Vec<u32> = [
+        // signals, tracing, process groups, namespaces, mounts and handles
+        62,101,109,112,129,155,161,165,166,200,234,272,297,304,308,310,311,424,428,429,430,431,432,433,438,442,
+        // privileged operations, modules, perf, keys, kexec, BPF, io_uring
+        103,159,163,164,167,168,169,170,171,172,173,174,175,176,178,179,227,246,248,249,250,298,300,301,313,317,320,321,323,425,426,427,443,
+        // metadata changes outside Landlock's filesystem rights
+        90,91,92,93,94,132,133,188,189,190,197,198,199,235,259,260,261,268,280,452,
+    ]
+    for nr in blocked { reject(mut b, nr, deny) }
+    // Return ENOSYS for clone3 so libc can retry clone. Reject namespaces and CLONE_PARENT.
+    reject(mut b, 435, 0x50026)
+    ins(mut b, 0x15, 0, 3, 56)
+    ins(mut b, 0x20, 0, 0, 16)
+    ins(mut b, 0x45, 0, 1, 0x7e028000)
+    ins(mut b, 6, 0, 0, deny)
+    ins(mut b, 0x20, 0, 0, 0)
+    // Prevent terminal input injection and changes to the controlling terminal.
+    ins(mut b, 0x15, 0, 5, 16)
+    ins(mut b, 0x20, 0, 0, 24)
+    reject(mut b, 0x5412, deny)
+    reject(mut b, 0x540e, deny)
+    ins(mut b, 0x20, 0, 0, 0)
+    if files { reject(mut b, 257, 0x7fc00000) }
+    if net != "all" {
+        for nr in [43u32,46u32,49u32,50u32,288u32,307u32] { reject(mut b, nr, deny) }
+        if net == "localhost" {
+            reject(mut b, 42, 0x7fc00000)
+            // send() uses sendto with a null destination on Linux.
+            ins(mut b, 0x15, 0, 5, 44)
+            ins(mut b, 0x20, 0, 0, 48)
+            ins(mut b, 0x15, 0, 2, 0)
+            ins(mut b, 0x20, 0, 0, 52)
+            ins(mut b, 0x15, 1, 0, 0)
+            ins(mut b, 6, 0, 0, deny)
+            ins(mut b, 0x20, 0, 0, 0)
+            ins(mut b, 0x15, 0, 8, 41)
+            ins(mut b, 0x20, 0, 0, 24)
+            ins(mut b, 0x54, 0, 0, 15)
+            ins(mut b, 0x15, 1, 0, 1)
+            ins(mut b, 6, 0, 0, deny)
+            ins(mut b, 0x20, 0, 0, 16)
+            ins(mut b, 0x15, 2, 0, 2)
+            ins(mut b, 0x15, 1, 0, 10)
+            ins(mut b, 6, 0, 0, deny)
+        } else {
+            reject(mut b, 44, deny)
+            reject(mut b, 41, deny)
+            reject(mut b, 42, deny)
+        }
+    }
+    ins(mut b, 6, 0, 0, 0x7fff0000)
+    b
+}
+
+fn compile_plan(r: Roots, net: str) -> Plan needs { std.os.Libc } fails { Invalid } {
+    if std.os.target() is .MacOs {
+        let s = seatbelt(r, net)
+        return Plan { rules: cstring(s), profile: s }
+    }
+    let p = Plan { profile: "Landlock ABI >= 3\nR read, W read/write, C brokered create/list, L list, D deny\nseccomp x86_64 network=$net deny ptrace mount kexec_load bpf io_uring and privileged operations\n" }
+    for path in r.system { grant(mut p, r, path, false, 0)? }
+    for path in r.ro { grant(mut p, r, path, false, 0)? }
+    for path in r.rw { grant(mut p, r, path, true, 0)? }
+    for path in r.deny { add_rule(mut p, "D", path) }
+    p.filter = seccomp(net, p.broker)
+    p.rules.push_byte(0)
+    p
+}
+
+test "SBPL quoted strings" { assert quote("a\"b\\c") == "\"a\\\"b\\\\c\"" }
+test "filter instruction alignment" { assert seccomp("none", false).len() % 8 == 0 }
+test "deny wins over exceptions" {
+    let r = Roots { cwd: "/x", rw: ["/x"], deny: ["/x/.env"], exceptions: ["/x/.env"] }
+    assert seatbelt(r, "none").ends_with("process-exec (subpath \"/x/.env\"))\n")
+}

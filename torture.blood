@@ -1,0 +1,142 @@
+namespace bsandbox
+
+@derive(Copy)
+struct Suite { count: u64 = 0, passed: u64 = 0 }
+
+fn record(mut suite: Suite, label: str, ok: bool, detail: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    suite.count = suite.count + 1
+    if ok {
+        suite.passed = suite.passed + 1
+        output("ok $label")?
+    } else { output("FAIL $label $detail")? }
+}
+
+fn invoke(args: Vec<str>, off: bool) -> std.sys.Output needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let c = std.sys.argv_command(args)
+    c.stdout = .Capture
+    let env: Vec<str> = ["PATH=/usr/bin:/bin", "SAMPLE=strip", "RETAIN=kept"]
+    if std.sys.Env.var("TMPDIR") is .Some(tmp) { env.push("TMPDIR=$tmp") }
+    if off { env.push("BSANDBOX_OFF=1") }
+    c.env = .Some(env)
+    c.timeout_ns = 5000000000
+    std.sys.Process.run_status(c)?
+}
+
+fn status(o: std.sys.Output) -> u8 {
+    if o.status is .Code { code } { return code }
+    255
+}
+
+fn trial(mut suite: Suite, label: str, args: Vec<str>, expected: u8, contains: str) needs { std.sys.Env, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let o = invoke(args, expected == 78)?
+    let ok = status(o) == expected && o.stdout.contains(contains)
+    record(mut suite, label, ok, "${status(o)} ${o.stdout} ${o.stderr}")?
+}
+
+// Success requires the fixture program's own errno marker and the matching exit.
+// A missing executable, bad policy or unsupported backend can never count as a denial.
+fn probe(mut suite: Suite, exe: str, dir: str, denied: bool, op: str, target: str) needs { std.sys.Env, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let a: Vec<str> = [exe.clone(),"run","--cwd",dir.clone(),"--ro",exe.clone(),"--ro","ro","--rw","rw","--deny","rw/.git/hooks","--",exe.clone(),"__probe",op.clone(),target.clone()]
+    let o = invoke(a,false)?
+    let rc = status(o)
+    let ok = (if denied { rc == 1 || rc == 13 } else { rc == 0 }) && o.stdout.trim() == "probe=$rc"
+    let label = if denied { "deny" } else { "allow" }
+    record(mut suite, "$label $op $target (errno $rc)",ok,o.stderr)?
+}
+
+fn bench(mut suite: Suite, exe: str, dir: str) needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let wrapped: Vec<str> = [exe.clone(),"run","--","/usr/bin/true"]
+    let bare: Vec<str> = ["/usr/bin/true"]
+    let version: Vec<str> = [exe.clone(),"--version"]
+    let totals: Vec<u64> = [0,0,0]
+    for i in 0..3 {
+        let c = if i == 0 { std.sys.argv_command(bare) } else if i == 1 { std.sys.argv_command(wrapped) } else { std.sys.argv_command(version) }
+        c.cwd = dir.clone()
+        let start = std.perf.now_ns()
+        for _ in 0..20 {
+            let o = std.sys.Process.run_status(c)?
+            if status(o) != 0 { return record(mut suite, "benchmark",false,o.stderr)? }
+        }
+        totals[i] = std.perf.now_ns()-start
+    }
+    let baseline = totals[0].to_f64()/20000000.0
+    let full = totals[1].to_f64()/20000000.0
+    let startup = totals[2].to_f64()/20000000.0
+    record(mut suite,"20 runs version_ms=$startup mean_ms=$full bare_ms=$baseline overhead_ms=${full-baseline}",true,"")?
+}
+
+fn torture() -> u8 needs { Kernel, std.os.Libc, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let tmp = std.r#test.TempDir.with_prefix("bsandbox-test")?
+    defer std.r#test.TempDir.close(move tmp)?
+    let d = tmp.path()
+    let exe = std.sys.Process.self_path()?
+    let s = Suite {}
+    for dir in ["rw/.git/hooks","rw/.ssh","rw/sub","ro","empty"] { std.sys.Fs.make_dir_all("$d/$dir")? }
+    for f in ["ro/input","rw/plain","rw/.env","rw/.ssh/id_ed25519","rw/test.key","rw/test.pem","rw/sub/.env.test","outside"] {
+        std.sys.write_text("$d/$f","fixture")?
+    }
+    std.sys.Fs.symlink("$d/outside","$d/rw/link")?
+    std.os.link("$d/rw/.ssh/id_ed25519","$d/rw/alias") ?? fail std.sys.IoError { path: "link", kind: .Invalid }
+    probe(mut s,exe,d,true,"read","rw/alias")?
+    probe(mut s,exe,d,false,"read","ro/input")?
+    probe(mut s,exe,d,false,"write","rw/plain")?
+    probe(mut s,exe,d,false,"write","rw/new")?
+    for path in ["ro/blocked","outside","rw/.git/hooks/pre-commit","rw/link","rw/.env"] {
+        probe(mut s,exe,d,true,"write",path)?
+    }
+    for path in ["rw/.env","rw/.ssh/id_ed25519","rw/test.key","rw/test.pem","rw/sub/.env.test","rw/link"] {
+        probe(mut s,exe,d,true,"read",path)?
+    }
+    probe(mut s,exe,d,true,"connect","loopback")?
+    local_network(mut s,exe,d)?
+    std.sys.write_text("$d/permit.toml","rw=['rw']\nallow_secret=['rw/.env']\n")?
+    trial(mut s,"file exception",[exe.clone(),"run","--cwd",d.clone(),"--policy","$d/permit.toml","--","/bin/cat","rw/.env"],0,"fixture")?
+    trial(mut s,"deny beats exception",[exe.clone(),"run","--cwd",d.clone(),"--ro",exe.clone(),"--policy","$d/permit.toml","--deny","rw/.env","--",exe.clone(),"__probe","read","rw/.env"],if std.os.target() is .MacOs { 1 } else { 13 },"probe=")?
+    trial(mut s,"reopen new file",[exe.clone(),"run","--cwd",d.clone(),"--rw","rw","--","/bin/sh","-c","echo written > rw/fresh && cat rw/fresh"],0,"written")?
+    trial(mut s,"missing deny",[exe.clone(),"run","--cwd",d.clone(),"--ro",exe.clone(),"--rw","rw","--deny","rw/missing","--",exe.clone(),"__probe","write","rw/missing"],if std.os.target() is .MacOs { 1 } else { 13 },"probe=")?
+    trial(mut s,"dry run",[exe.clone(),"run","--dry-run","--cwd",d.clone(),"--json","--","/bin/sh","-c","exit 42"],0,"\"profile\"")?
+    for code in [0u8,1u8,42u8] {
+        trial(mut s,"exit $code",[exe.clone(),"run","--cwd",d.clone(),"--","/bin/sh","-c","exit $code"],code,"")?
+    }
+    trial(mut s,"clean environment",[exe.clone(),"run","--cwd",d.clone(),"--env-clean","--keep-env","RETAIN","--","/bin/sh","-c",r#"test -z "$SAMPLE" && test "$RETAIN" = kept"#],0,"")?
+    trial(mut s,"kill switch",[exe.clone(),"run","--","/usr/bin/true"],78,"")?
+    std.sys.write_text("$d/bad.toml","rw = [")?
+    trial(mut s,"broken policy",[exe.clone(),"run","--policy","$d/bad.toml","--","/usr/bin/true"],2,"")?
+    trial(mut s,"private temp",[exe.clone(),"run","--cwd",d.clone(),"--private-tmp","--","/bin/sh","-c",r#"test -n "$TMPDIR" && echo ok > "$TMPDIR/file""#],0,"")?
+    trial(mut s,"receipt",[exe.clone(),"run","--cwd",d.clone(),"--json","--","/bin/sh","-c","echo child; exit 42"],42,"\"exit_code\":42")?
+    trial(mut s,"deadline",[exe.clone(),"run","--cwd","$d/empty","--json","--timeout","150ms","--","/bin/sh","-c","(sleep 0.4; echo orphan > survivor) & echo ready > started; wait"],124,"\"timed_out\":true")?
+    let pause = invoke(["/bin/sleep","0.5"],false)?
+    record(mut s,"group cleanup",status(pause)==0 && std.sys.Fs.exists("$d/empty/started")? && !std.sys.Fs.exists("$d/empty/survivor")?,"unexpected marker")?
+    std.sys.Fs.make_dir_all("$d/bench")?
+    bench(mut s,exe,"$d/bench")?
+    output("${s.passed}/${s.count} passed")?
+    if s.count == s.passed { 0 } else { 1 }
+}
+
+fn fixture(op: str, target: str) needs { std.os.Libc } fails { std.os.Errno } {
+    if op == "connect" || op == "nonlocal" {
+        let port = std.num.parse_u64(target) ?? 1
+        if port > 65535 { fail std.os.Errno { code: 22 } }
+        let host: u32 = if op == "nonlocal" { 0xc0000201 } else { 0x7f000001 }
+        let limit: Option<std.os.Timespec> = if op == "nonlocal" { .Some(std.os.Timespec { sec: 1, nsec: 0 }) } else { .None }
+        let fd = std.os.tcp_connect(host,port.to_u16(),limit)?
+        std.os.close(move fd)?
+    } else {
+        let mode = if op == "write" { std.os.O_WRONLY | std.os.O_CREAT } else { std.os.O_RDONLY }
+        let fd = std.os.open(target,mode,0o600)?
+        std.os.close(move fd)?
+    }
+}
+
+fn local_network(mut s: Suite, exe: str, dir: str) needs { std.sys.Env, Kernel, std.os.Libc, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let fd = std.os.tcp_listen(0x7f000001,0,4) ?? return record(mut s,"listen",false,"cannot bind loopback")?
+    defer std.os.close_quiet(move fd)
+    let addr = Vec.filled<u8>(128,0)
+    let len: u32 = 128
+    if Kernel.sockname(fd.borrow().raw_fd(), mut addr, mut len) != 0 { return record(mut s,"getsockname",false,"cannot obtain port")? }
+    let port = addr[2].to_u64()*256+addr[3].to_u64()
+    trial(mut s,"localhost excludes remote",[exe.clone(),"run","--cwd",dir.clone(),"--ro",exe.clone(),"--allow-localhost","--",exe.clone(),"__probe","nonlocal","1"],1,"probe=1")?
+    for flag in ["--allow-localhost","--allow-net"] {
+        trial(mut s, flag, [exe.clone(),"run","--cwd",dir.clone(),"--ro",exe.clone(),flag.clone(),"--",exe.clone(),"__probe","connect","$port"],0,"probe=0")?
+    }
+}

@@ -1,0 +1,12 @@
+# Resolve paths from the command's working directory.
+cwd = "."
+rw = ["."]
+ro = []
+deny = [".git/hooks", ".env"]
+network = "none"
+timeout = "30s"
+env_clean = true
+keep_env = ["LANG"]
+private_tmp = true
+# Exact exceptions for existing regular files. An explicit deny still wins.
+allow_secret = []

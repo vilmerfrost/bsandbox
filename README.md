@@ -1,0 +1,119 @@
+# bsandbox
+
+Run a command with filesystem and network restrictions on macOS arm64 or Linux x86-64.
+The CLI, TOML parser, policy compiler and tests use Blood 0.0.26. A small C11 shim
+calls the operating system. The executable needs only system libraries.
+
+## Start here
+
+Build with Blood 0.0.26 and Clang. Use the checked-in dependency lock.
+
+```sh
+blood pkg fetch
+blood build --release
+./bsandbox doctor --json
+./bsandbox check --policy example.toml --show-profile
+./bsandbox run --policy example.toml -- /bin/sh -c 'echo ok > "$TMPDIR/result"'
+./bsandbox run --env-clean --timeout 2s --json -- /usr/bin/true
+```
+
+For untrusted work, start with a small, isolated directory. Grant only the inputs
+and output directory the program needs. This example leaves the input read-only.
+
+```sh
+mkdir -p input output
+./bsandbox run --ro input --rw output --deny output/hooks --no-net \
+  --env-clean -- /bin/sh -c 'echo result > output/report'
+```
+
+## Policy
+
+Use a flat TOML table. [example.toml](example.toml) lists all fields.
+The CLI appends to lists and overrides scalar settings. Unknown keys, wrong
+types, malformed input, unsupported flags and unresolved grants stop the run.
+
+| TOML | CLI | Default and behavior |
+| --- | --- | --- |
+| `cwd` | `--cwd DIR` | Current directory. Relative grants and denials resolve here. |
+| `rw` | `--rw DIR` | Empty list grants the working directory. An explicit list replaces that default. |
+| `ro` | `--ro PATH` | Extra read-only directories or regular files. Read-only takes precedence over writable. |
+| `deny` | `--deny PATH` | Block a path and its descendants, including missing names. Overrides every grant. |
+| `allow_secret` | Policy only | Exact existing single-link files exempt from automatic protection inside a grant. |
+| `network` | `--no-net`, `--allow-localhost`, `--allow-net` | `"none"` by default, `"localhost"` for outbound loopback TCP, `"all"` for network access. |
+| `timeout` | `--timeout 500ms` | No deadline by default. Positive integer with `ms`, `s` or `m`, up to 24 hours. |
+| `env_clean` | `--env-clean` | False. When true, set a system PATH and discard other variables. |
+| `keep_env` | `--keep-env NAME` | Preserve named variables in clean mode. Repeat to keep more. |
+| `private_tmp` | `--private-tmp` | False. Create a per-run writable directory, set TMPDIR and remove it after the run. |
+
+Use `~/` for the caller's home. The policy filename is relative to the caller.
+Existing paths are canonicalized, including macOS temporary directory aliases.
+The filesystem root cannot be a working directory or a user grant.
+
+`check` and `run --dry-run` print the generated plan without launching a command.
+`--show-profile` requests the same output. Use `--json` for machine-readable
+plans or diagnostics. A preview of private temporary storage uses a disposable path.
+
+## Results
+
+By default, the child inherits standard input, output and error. In JSON mode
+both child output streams go to stderr. Stdout carries one receipt with
+`exit_code`, `elapsed_ms`, `backend`, `timed_out` and `killed_signal`.
+Elapsed time includes policy compilation and execution. A signal number of zero
+means no terminating signal.
+
+Normal exit codes pass through unchanged. Signal exits use 128 plus the signal.
+A timeout kills the process group and returns 124. Invalid input returns 2.
+An unavailable backend or `BSANDBOX_OFF=1` refuses execution with 78.
+Execution failures return 126 or 127. Use `doctor --json` to test enforcement
+in the current environment. A nested Seatbelt refusal also returns 78.
+
+## Enforcement and limits
+
+- macOS applies an in-memory Seatbelt profile before exec. The profile denies
+  by default and includes path rules and a secret-name regular expression.
+  Apple has deprecated the Seatbelt initialization API. Check support on each OS version.
+- Linux needs Landlock ABI 3 or newer, no-new-privileges, seccomp filters and
+  `close_range`. The filter checks the syscall architecture and restricts
+  tracing, mounts, process groups, module loading, BPF, io_uring and network operations.
+  Loopback mode and file creation beside exclusions also require seccomp notifications,
+  process memory reads and pidfd descriptor duplication by the parent.
+- [Landlock grants accumulate](https://docs.kernel.org/userspace-api/landlock.html).
+  At an ancestor of an exclusion the compiler grants directory listing and handles
+  siblings separately. At these split directories, a supervisor can create ordinary
+  files exclusively and [pass their descriptors](https://man7.org/linux/man-pages/man2/seccomp_unotify.2.html)
+  for `openat`. Reopens require a recorded device and inode. The record buffer is
+  64 KiB per invocation. Directory creation, removal, renames and alternative open
+  APIs can be more restrictive there. Use a separate output directory for builds.
+- The pinned bsafe policy checks the names in user-granted trees at launch.
+  It protects existing credentials, including `.ssh`, `.aws`, `.gnupg`,
+  `.env*`, `*.key` and `*.pem`. Multiply linked files are excluded.
+  Linux rules cover the initial tree. New names in unrestricted writable subtrees
+  do not trigger a new scan. Keep other writers out of the tree during setup and execution.
+  Explicitly deny sensitive paths that may appear later.
+- Installed runtime trees are trusted read-only inputs. These include available
+  system binaries, libraries, frameworks, Homebrew, certificate stores and selected
+  devices. Use `check` to inspect the exact list. Keep credentials out of these trees.
+- The parent closes extra inherited descriptors in the child. Treat standard streams,
+  the environment, network services you enable and all writable code as capabilities.
+  Use `--env-clean` to avoid passing credentials. The sandbox does not virtualize
+  metadata, isolate every IPC channel, cap memory or guarantee containment of
+  descendants that leave a process group on macOS. Run as an unprivileged user.
+
+## Verify
+
+```sh
+blood check
+blood lint
+blood test
+blood build --release
+./bsandbox torture-check --all
+bsynth scan --repo .
+```
+
+The torture suite makes disposable fixtures, checks kernel errno values, exercises a
+live loopback listener and verifies timeout cleanup. It measures 20 launches each
+of the version command, bare `/usr/bin/true` and sandboxed `/usr/bin/true` in
+an empty directory. Overhead is the difference of the last two means. Seatbelt
+initialization and filesystem scanning can exceed 1 ms. Larger grants cost more.
+
+MIT.

@@ -1,0 +1,163 @@
+namespace bsandbox
+
+struct Invalid { message: str }
+struct Policy {
+    ro: Vec<str> = [],
+    rw: Vec<str> = [],
+    deny: Vec<str> = [],
+    allow_secret: Vec<str> = [],
+    keep: Vec<str> = [],
+    network: str = "none",
+    cwd: str = ".",
+    timeout: u64 = 0,
+    clean: bool = false,
+    temp: bool = false,
+}
+struct Request {
+    policy: Policy = Policy {},
+    json: bool = false,
+    preview: bool = false,
+    args: Vec<str> = [],
+}
+
+fn duration(s: str) -> u64 fails { Invalid } {
+    let ms = s.ends_with("ms")
+    if !ms && !s.ends_with("s") && !s.ends_with("m") {
+        fail Invalid { message: "timeout needs ms, s or m" }
+    }
+    let digits = s[0..s.len() - (if ms { 2 } else { 1 })]
+    let n = std.num.parse_u64(digits) ?? 0
+    let scale: u64 = if ms { 1 } else if s.ends_with("s") { 1000 } else { 60000 }
+    if n == 0 || n > 86400000 / scale { fail Invalid { message: "timeout must be 1ms to 24h" } }
+    n * scale
+}
+
+fn valid_name(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if !(c == 95 || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (i > 0 && c >= 48 && c <= 57)) {
+            return false
+        }
+    }
+    true
+}
+
+fn value(mut p: Policy, k: str, s: str) fails { Invalid } {
+    if s.is_empty() { fail Invalid { message: "empty $k" } }
+    for c in s.chars() {
+        if c < 32 || c == 127 { fail Invalid { message: "control character in $k" } }
+    }
+    if k == "ro" { p.ro.push(s.clone()) }
+    else if k == "rw" { p.rw.push(s.clone()) }
+    else if k == "deny" { p.deny.push(s.clone()) }
+    else if k == "allow_secret" { p.allow_secret.push(s.clone()) }
+    else if k == "keep_env" && valid_name(s) { p.keep.push(s.clone()) }
+    else if k == "timeout" { p.timeout = duration(s)? }
+    else if k == "cwd" { p.cwd = s.clone() }
+    else if k == "network" && (s == "none" || s == "localhost" || s == "all") { p.network = s.clone() }
+    else { fail Invalid { message: "invalid $k" } }
+}
+
+fn parse_policy(s: str) -> Policy fails { Invalid } {
+    let doc = try { toml.parse(s)? } catch { toml.Error { .. } => fail Invalid { message: "malformed TOML" } }
+    let p = Policy {}
+    if doc is .Table { entries } {
+        for e in entries {
+            let k = e.key.clone()
+            if e.value is .Array { items } {
+                if !one_of(["ro","rw","deny","allow_secret","keep_env"], k) {
+                    fail Invalid { message: "unexpected array $k" }
+                }
+                for item in items {
+                    if item is .Str { v } { value(mut p, k, v)? }
+                    else { fail Invalid { message: "expected string in $k" } }
+                }
+            } else if e.value is .Str { v } {
+                if k != "network" && k != "timeout" && k != "cwd" { fail Invalid { message: "unexpected string $k" } }
+                value(mut p, k, v)?
+            } else if e.value is .Bool { v } {
+                if k == "env_clean" { p.clean = v }
+                else if k == "private_tmp" { p.temp = v }
+                else { fail Invalid { message: "unexpected boolean $k" } }
+            } else { fail Invalid { message: "unexpected policy field $k" } }
+        }
+    } else { fail Invalid { message: "expected a TOML table" } }
+    p
+}
+
+fn parse(a: Vec<str>) -> Request needs { std.sys.Fs } fails { Invalid } {
+    let r = Request { preview: a[0] == "check" }
+    let pairs: Vec<str> = []
+    let loaded = false
+    loop (i: u64 = 1) {
+        if i >= a.len() { break }
+        let k = a[i].clone()
+        if k == "--" && a[0] == "run" { r.args = a.slice(i+1, a.len()); break }
+        if k == "--json" { r.json = true }
+        else if k == "--dry-run" || k == "--show-profile" { r.preview = true }
+        else if one_of(["--env-clean","--private-tmp","--no-net","--allow-net","--allow-localhost"], k) {
+            pairs.push(k.clone())
+            pairs.push("")
+        } else {
+            if i+1 >= a.len() || a[i+1].starts_with("--") { fail Invalid { message: "missing value or unknown flag $k" } }
+            if k == "--policy" && !loaded {
+                let s = std.sys.Fs.read_text(a[i+1]) ?? fail Invalid { message: "cannot read policy as UTF-8" }
+                r.policy = parse_policy(s)?
+                loaded = true
+            } else if one_of(["--ro","--rw","--deny","--keep-env","--timeout","--cwd"], k) {
+                pairs.push(k.clone())
+                pairs.push(a[i+1].clone())
+            } else { fail Invalid { message: "unknown or repeated flag $k" } }
+            continue(i+2)
+        }
+        continue(i+1)
+    }
+    loop (j: u64 = 0) {
+        if j == pairs.len() { break }
+        let k = pairs[j].clone()
+        if k == "--env-clean" { r.policy.clean = true }
+        else if k == "--private-tmp" { r.policy.temp = true }
+        else if k == "--no-net" { r.policy.network = "none" }
+        else if k == "--allow-net" { r.policy.network = "all" }
+        else if k == "--allow-localhost" { r.policy.network = "localhost" }
+        else { value(mut r.policy, k[2..k.len()].clone().replace("-", "_"), pairs[j+1])? }
+        continue(j+2)
+    }
+    if !r.preview && (r.args.is_empty() || r.args[0].is_empty()) {
+        fail Invalid { message: "run needs -- COMMAND [ARG...]" }
+    }
+    r
+}
+
+test "defaults deny networking" { assert parse_policy("")?.network == "none" }
+test "durations" { assert duration("2m")? == 120000 && duration("5ms")? == 5 }
+test "timeout overflow" { assert (try duration("18446744073709551615s")).is_err() }
+test "unknown key" { assert (try parse_policy("net = true")).is_err() }
+test "duplicate key" { assert (try parse_policy("ro=[]\nro=[]")).is_err() }
+test "wrong type" { assert (try parse_policy("deny = 'x'")).is_err() }
+test "no NUL" { assert (try parse_policy("rw=[\"x\\u0000y\"]")).is_err() }
+test "environment names" { assert valid_name("A_3") && !valid_name("A=b") && !valid_name("1") }
+test "typed policy" {
+    let p = parse_policy("ro=['a']\nrw=['b']\nnetwork='localhost'\nenv_clean=true\nkeep_env=['OK']")?
+    assert p.ro[0] == "a" && p.rw[0] == "b" && p.clean && p.network == "localhost" && p.keep[0] == "OK"
+}
+
+fn one_of(keys: [str], k: str) -> bool {
+    for s in keys { if s == k { return true } }
+    false
+}
+
+test "invalid network" { assert (try parse_policy("network='yes'")).is_err() }
+test "argv preserved after separator" {
+    provide { std.sys.MemFs } {
+        let r = parse(["run","--allow-net","--no-net","--","echo","","--json"] )?
+        assert !r.json && r.args.len() == 3 && r.args[1] == "" && r.args[2] == "--json"
+        assert r.policy.network == "none"
+    }
+}
+test "unknown flags rejected" {
+    provide { std.sys.MemFs } {
+        assert (try parse(["run","--typo","--","true"])).is_err()
+    }
+}

@@ -1,0 +1,126 @@
+namespace bsandbox
+
+// A split directory cannot grant WRITE_FILE to descendants. For a new leaf,
+// create exclusively in its exact parent, then pass the descriptor with ADDFD.
+// Record identity before allowing any reopen. All other opens go to Landlock.
+extern service Links {
+    fn readlink(@ptr path: [u8], mut buf: [u8]) -> i64 = "readlink"
+}
+
+fn relative_to(pid: u32, dirfd: i32, name: str) -> str needs { Links } {
+    if name.starts_with("/") { return name.clone() }
+    let base = if dirfd == -100 { "/proc/$pid/cwd" } else { "/proc/$pid/fd/$dirfd" }
+    let buf = Vec.filled<u8>(4096,0)
+    let n = Links.readlink(cstring(base),mut buf)
+    if n < 1 || n >= 4096 { return "" }
+    let cwd = std.text.from_utf8_slice(buf[0..n.to_u64()]) ?? return ""
+    if !cwd.starts_with("/") { return "" }
+    std.path.join(cwd,name)
+}
+
+fn split_parent(rules: [u8], parent: str, path: str) -> bool {
+    let found = false
+    loop (i: u64 = 0) {
+        if i >= rules.len() || rules[i] == 0 { break }
+        let end = std.bytes.find_byte(rules,i,rules.len(),0)
+        if rules[i] == 67 || rules[i] == 68 {
+            let rule = std.text.from_utf8_slice(rules[i+1..end]) ?? return false
+            if rules[i] == 67 && rule == parent { found = true }
+            if rules[i] == 68 && (under(path,rule) || under(rule,path)) { return false }
+        }
+        continue(end+1)
+    }
+    found
+}
+
+fn identity(fd: std.os.Fd) -> str needs { std.os.Libc } {
+    let st = fd.fstat() ?? return ""
+    if (std.sys.stat_mode(st) & 0xf000) != 0x8000 { return "" }
+    "${std.sys.stat_dev(st)}:${std.sys.stat_ino(st)}"
+}
+
+fn offer(path: str, rules: [u8], mut ledger: [u8], flags: i32, mode: u32) -> i32 needs { std.os.Libc } {
+    if !path.starts_with("/") || path.ends_with("/") || path.len() > 4095 { return -1 }
+    let parent = std.path.parent(path) ?? return -1
+    if !split_parent(rules,parent,path) { return -1 }
+    let leaf = path[parent.len()+1..path.len()].clone()
+    if leaf.is_empty() || leaf == "." || leaf == ".." || leaf.contains("/") || protected_name(leaf) { return -1 }
+    // Only ordinary opens. Do not copy special flags, permission bits or a child pointer.
+    if flags < 0 || (flags & 3) == 3 || (flags & 0x610000) != 0 { return -1 }
+    let write = flags & 3
+    let opts = write | (flags & std.os.O_APPEND) | 0x20000
+    let dir = std.os.open(parent,0x310000,0) ?? return -1
+    defer std.os.close_quiet(move dir)
+    let used = std.bytes.find_byte(ledger,0,ledger.len(),0)
+    if (flags & std.os.O_CREAT) != 0 && used + 48 < ledger.len() {
+        let created = try std.os.openat(dir,leaf,opts | std.os.O_CREAT | std.os.O_EXCL,mode & 0x1ff)
+        match move created {
+            .Err(_) => (),
+            .Ok(file) => {
+                let key = identity(file)
+                if key.is_empty() { std.os.close_quiet(move file); return -1 }
+                let entry = ":$key\n"
+                for j in 0..entry.len() { ledger[used+j] = entry.byte(j) }
+                return std.os.into_raw(move file)
+            },
+        }
+    }
+    if used == 0 || (flags & std.os.O_EXCL) != 0 { return -1 }
+    let pin = std.os.openat(dir,leaf,0x220000,0) ?? return -1
+    defer std.os.close_quiet(move pin)
+    let id = identity(pin)
+    let known = std.text.from_utf8_slice(ledger[0..used]) ?? return -1
+    if id.is_empty() || !known.contains(":$id\n") { return -1 }
+    let via = "/proc/self/fd/${pin.borrow().raw_fd()}"
+    let opened = std.os.open(via,write | (flags & (std.os.O_TRUNC | std.os.O_APPEND)),0) ?? return -1
+    std.os.into_raw(move opened)
+}
+
+@export("bs_offer")
+pub fn handle_open(pid: u32, dirfd: i32, name: [u8], rules: [u8], mut ledger: [u8], flags: i32, mode: u32) -> i32 {
+    provide { Links, std.os.Libc } {
+        let n = std.bytes.find_byte(name,0,name.len(),0)
+        if n == 0 || n == name.len() { return -1 }
+        let word = std.text.from_utf8_slice(name[0..n]) ?? return -1
+        let path = relative_to(pid,dirfd,word)
+        offer(path,rules,mut ledger,flags,mode)
+    }
+}
+
+@export("bs_now")
+pub fn now_ms() -> u64 { std.perf.now_ns()/1000000 }
+
+// Linux sockaddr_in and sockaddr_in6, with a little-endian address family.
+@export("bs_loopback")
+pub fn loopback(addr: [u8]) -> i32 {
+    if addr.len() == 16 && addr[0] == 2 && addr[1] == 0 && addr[4] == 127 { return 1 }
+    if addr.len() != 28 || addr[0] != 10 || addr[1] != 0 || addr[23] != 1 { return 0 }
+    for i in 8..23 { if addr[i] != 0 { return 0 } }
+    1
+}
+
+test "loopback families" {
+    let v4 = Vec.filled<u8>(16,0)
+    v4[0] = 2
+    v4[4] = 127
+    assert loopback(v4) == 1
+    v4[4] = 1
+    assert loopback(v4) == 0
+    let v6 = Vec.filled<u8>(28,0)
+    v6[0] = 10
+    v6[23] = 1
+    assert loopback(v6) == 1
+    v6[15] = 1
+    assert loopback(v6) == 0
+}
+
+test "broker respects missing denials" {
+    let rules = std.bytes.Bytes.new()
+    rules.push_str("C/work")
+    rules.push_byte(0)
+    rules.push_str("D/work/hooks")
+    rules.push_byte(0)
+    assert split_parent(rules,"/work","/work/out")
+    assert !split_parent(rules,"/work","/work/hooks")
+    assert !split_parent(rules,"/other","/other/out")
+}

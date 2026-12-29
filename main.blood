@@ -1,0 +1,160 @@
+namespace bsandbox
+
+extern service Kernel {
+    fn path(@ptr s: [u8], mut buf: [u8]) -> u64 = "bs_path"
+    fn info(mut buf: [u8], mut abi: i32, mut sec: i32) -> u64 = "bs_info"
+    fn run(data: [u8], rules: [u8], filter: [u8], ms: u64, flags: i32, mut signal: i32, mut timed: i32) -> i32 = "bs_run"
+    fn sockname(fd: i32, @ptr mut addr: [u8], mut len: u32) -> i32 = "getsockname"
+}
+
+fn backend() -> str {
+    if std.os.target() is .MacOs { "seatbelt" } else { "landlock+seccomp" }
+}
+
+fn output(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("$s\n")?
+}
+
+fn help() -> str {
+    r#"bsandbox 1.0.0
+  bsandbox run [OPTIONS] -- COMMAND [ARG...]
+  bsandbox check [--policy FILE] [--show-profile] [--json]
+  bsandbox doctor [--json]
+  bsandbox torture-check --all
+  bsandbox --help | --version
+
+  --policy FILE      TOML settings. CLI lists append, scalar flags override.
+  --cwd DIR          Base for relative rules and the command
+  --ro DIR           Read-only root (repeatable)
+  --rw DIR           Writable root (repeatable, defaults to cwd)
+  --deny PATH        Always deny this subtree (repeatable)
+  --no-net           Default. Alternatives --allow-localhost or --allow-net
+  --env-clean        Pass only PATH and variables named by --keep-env NAME
+  --private-tmp      Create a writable temporary directory and set TMPDIR
+  --timeout 500ms    Kill the process group on expiry (ms, s or m)
+  --dry-run          Print the plan without executing the command
+  --json             Reserve stdout for JSON and send child output to stderr
+
+Exit 2 for invalid input, 78 for unavailable isolation, 124 on timeout.
+BSANDBOX_OFF=1 refuses execution."#
+}
+
+@derive(std.Json)
+struct Report {
+    os: str, arch: str, kernel: str, backend: str, landlock_abi: i32,
+    seccomp: bool, seatbelt: bool, available: bool,
+}
+
+fn doctor(json: bool) -> u8 needs { Kernel, std.sys.Stdio } fails { std.sys.IoError } {
+    let buf = Vec.filled<u8>(512,0)
+    let abi: i32 = 0
+    let sec: i32 = 0
+    let n = Kernel.info(mut buf, mut abi, mut sec)
+    let version = if n > 0 && n < buf.len() { std.text.from_utf8_lossy(buf[0..n]) } else { "unknown" }
+    let mac = std.os.target() is .MacOs
+    let rules = if mac { cstring("(version 1)(deny default)") } else { cstring("") }
+    let mut_data = cstring(".")
+    mut_data.push_byte(0)
+    mut_data.push_byte(0)
+    let sig: i32 = 0
+    let timeout: i32 = 0
+    let ok = Kernel.run(mut_data, rules, seccomp("none", false), 0, 0, mut sig, mut timeout) == 0
+    let report = Report {
+        os: if mac { "macos" } else { "linux" }, arch: if mac { "arm64" } else { "x86_64" },
+        kernel: version.clone(), backend: backend(), landlock_abi: abi, seccomp: sec == 1, seatbelt: mac && ok, available: ok,
+    }
+    if json { output(std.json.encode(report))? }
+    else { output("${report.os} ${report.arch} $version  ${backend()} available=$ok  Seatbelt=${report.seatbelt} Landlock ABI=$abi seccomp=${report.seccomp}")? }
+    if ok { 0 } else { 78 }
+}
+
+fn payload(r: Request, cwd: str, tmp: str) -> std.bytes.Bytes needs { std.sys.Env } {
+    let b = cstring(cwd)
+    b.push_str(tmp)
+    b.push_byte(0)
+    if r.policy.clean {
+        if !r.policy.keep.contains("PATH") {
+            b.push_str("PATH=/usr/bin:/bin:/usr/sbin:/sbin")
+            b.push_byte(0)
+        }
+        for key in r.policy.keep {
+            if std.sys.Env.var(key) is .Some(v) {
+                b.push_str("$key=$v")
+                b.push_byte(0)
+            }
+        }
+    }
+    b.push_byte(0)
+    for arg in r.args {
+        b.push_str(arg)
+        b.push_byte(0)
+    }
+    b
+}
+
+@derive(std.Json)
+struct Receipt { exit_code: i32, elapsed_ms: f64, backend: str, timed_out: bool, killed_signal: i32 }
+@derive(std.Json)
+struct Preview { backend: str, cwd: str, network: str, profile: str }
+
+fn execute(r: Request, tmp: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.os.Libc, Kernel } fails { Invalid, std.sys.IoError } {
+    let start = std.perf.now_ns()
+    let roots = resolve(r.policy, tmp)?
+    let plan = compile_plan(roots, r.policy.network)?
+    if r.preview {
+        if r.json {
+            output(std.json.encode(Preview { backend: backend(), cwd: roots.cwd.clone(), network: r.policy.network.clone(), profile: plan.profile.clone() }))?
+        } else { output(plan.profile)? }
+        return 0
+    }
+    let sig: i32 = 0
+    let timed: i32 = 0
+    let flags: i32 = 0
+    if r.json { flags = flags + 1 }
+    if r.policy.clean { flags = flags + 2 }
+    if std.os.target() is .Linux && (plan.broker || r.policy.network == "localhost") { flags = flags + 4 }
+    let code = Kernel.run(payload(r, roots.cwd, tmp), plan.rules, plan.filter, r.policy.timeout, flags, mut sig, mut timed)
+    if r.json {
+        let elapsed = (std.perf.now_ns()-start).to_f64() / 1000000.0
+        output(std.json.encode(Receipt { exit_code: code, elapsed_ms: elapsed, backend: backend(), timed_out: timed != 0, killed_signal: sig }))?
+    }
+    code.to_u8()
+}
+
+fn dispatch(a: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc, Kernel } fails { Invalid, std.sys.IoError } {
+    if a.is_empty() || a[0] == "--help" || a[0] == "-h" || (a.len() == 2 && a[1] == "--help") { output(help())?; return 0 }
+    if a[0] == "--version" && a.len() == 1 { output("bsandbox 1.0.0")?; return 0 }
+    if (std.sys.Env.var("BSANDBOX_OFF") ?? "") == "1" {
+        std.sys.Stdio.eprintln("bsandbox disabled by BSANDBOX_OFF")
+        return 78
+    }
+    if a[0] == "doctor" && (a.len() == 1 || (a.len() == 2 && a[1] == "--json")) { return doctor(a.len() == 2)? }
+    if a[0] == "torture-check" && a.len() == 2 && a[1] == "--all" { return torture()? }
+    if a[0] == "__probe" && a.len() == 3 {
+        let rc = try { fixture(a[1],a[2])?; 0i32 } catch { std.os.Errno { code } => code }
+        output("probe=$rc")?
+        if rc == 0 || rc == 1 || rc == 13 { return rc.to_u8() }
+        return 99
+    }
+    if a[0] != "run" && a[0] != "check" { fail Invalid { message: "unknown command or option" } }
+    let r = parse(a)?
+    if r.policy.temp {
+        let tmp = std.r#test.TempDir.with_prefix("bsandbox")?
+        defer std.r#test.TempDir.close(move tmp)?
+        return execute(r, tmp.path())?
+    }
+    execute(r, "")?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, Kernel } {
+        try {
+            let a: Vec<str> = []
+            for word in std.os.args_bytes() { a.push(word.to_str() ?? fail Invalid { message: "non-UTF-8 argument" }) }
+            dispatch(a)?
+        } catch {
+            Invalid { message } => { std.sys.Stdio.eprintln("bsandbox: $message (see --help)"); 2 },
+            std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("bsandbox: I/O failed at $path"); 78 },
+        }
+    }
+}

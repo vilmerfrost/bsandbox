@@ -1,0 +1,13 @@
+Package {
+    name: "bsandbox"
+    entry: "bsandbox.main"
+    deps: [
+        Dep { name: "bsafe", source: .Git { url: "https://github.com/vilmerfrost/bsafe.git", rev: "bd21c96f58007b7b8d8dda26775241bd849f531b" }, caps: [.Fs] }
+        Dep { name: "toml", source: .Blood, caps: [] }
+    ]
+    ffi: Ffi {
+        symbols: ["bs_*", "readlink", "getsockname"]
+        macos: Link { c_sources: ["kernel.c"], c_flags: ["-std=c11"] }
+        linux: Link { c_sources: ["kernel.c"], c_flags: ["-std=c11"] }
+    }
+}
