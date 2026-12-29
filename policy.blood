@@ -89,26 +89,46 @@ fn parse_policy(s: str) -> Policy fails { Invalid } {
 fn parse(a: Vec<str>) -> Request needs { std.sys.Fs } fails { Invalid } {
     let r = Request { preview: a[0] == "check" }
     let pairs: Vec<str> = []
-    let loaded = false
+    let seen = Set.new<str>()
+    let network = ""
+    let preview = ""
     loop (i: u64 = 1) {
         if i >= a.len() { break }
         let k = a[i].clone()
         if k == "--" && a[0] == "run" { r.args = a.slice(i+1, a.len()); break }
+        let list = one_of(["--ro","--rw","--deny","--keep-env"],k)
+        let net = one_of(["--no-net","--allow-net","--allow-localhost"],k)
+        if !list && !seen.insert(k.clone()) { fail Invalid { message: "repeated flag $k" } }
+        if net {
+            if !network.is_empty() { fail Invalid { message: "$k conflicts with $network" } }
+            network = k.clone()
+        }
         if k == "--json" { r.json = true }
-        else if k == "--dry-run" || k == "--show-profile" { r.preview = true }
-        else if one_of(["--env-clean","--private-tmp","--no-net","--allow-net","--allow-localhost"], k) {
+        else if k == "--dry-run" || k == "--show-profile" {
+            if !preview.is_empty() { fail Invalid { message: "$k repeats $preview" } }
+            preview = k.clone()
+            r.preview = true
+        }
+        else if net || k == "--env-clean" || k == "--private-tmp" {
             pairs.push(k.clone())
             pairs.push("")
         } else {
-            if i+1 >= a.len() || a[i+1].starts_with("--") { fail Invalid { message: "missing value or unknown flag $k" } }
-            if k == "--policy" && !loaded {
-                let s = std.sys.Fs.read_text(a[i+1]) ?? fail Invalid { message: "cannot read policy as UTF-8" }
-                r.policy = parse_policy(s)?
-                loaded = true
-            } else if one_of(["--ro","--rw","--deny","--keep-env","--timeout","--cwd"], k) {
+            if !list && !one_of(["--policy","--timeout","--cwd"],k) {
+                fail Invalid { message: "unknown option or argument ${std.json.encode(k)}" }
+            }
+            if i+1 >= a.len() || a[i+1].is_empty() || a[i+1].starts_with("--") || a[i+1] == "-h" {
+                fail Invalid { message: "missing value for $k" }
+            }
+            if k == "--policy" {
+                let file = std.json.encode(a[i+1])
+                let s = std.sys.Fs.read_text(a[i+1]) ?? fail Invalid { message: "cannot read --policy $file as UTF-8" }
+                r.policy = try { parse_policy(s)? } catch {
+                    Invalid { message } => fail Invalid { message: "--policy $file: $message" },
+                }
+            } else {
                 pairs.push(k.clone())
                 pairs.push(a[i+1].clone())
-            } else { fail Invalid { message: "unknown or repeated flag $k" } }
+            }
             continue(i+2)
         }
         continue(i+1)
@@ -121,10 +141,14 @@ fn parse(a: Vec<str>) -> Request needs { std.sys.Fs } fails { Invalid } {
         else if k == "--no-net" { r.policy.network = "none" }
         else if k == "--allow-net" { r.policy.network = "all" }
         else if k == "--allow-localhost" { r.policy.network = "localhost" }
-        else { value(mut r.policy, k[2..k.len()].clone().replace("-", "_"), pairs[j+1])? }
+        else {
+            try { value(mut r.policy, k[2..k.len()].clone().replace("-", "_"), pairs[j+1])? } catch {
+                Invalid { message } => fail Invalid { message: "$k ${std.json.encode(pairs[j+1])}: $message" },
+            }
+        }
         continue(j+2)
     }
-    if !r.preview && (r.args.is_empty() || r.args[0].is_empty()) {
+    if a[0] == "run" && (r.args.is_empty() || r.args[0].is_empty()) {
         fail Invalid { message: "run needs -- COMMAND [ARG...]" }
     }
     r
@@ -151,7 +175,7 @@ fn one_of(keys: [str], k: str) -> bool {
 test "invalid network" { assert (try parse_policy("network='yes'")).is_err() }
 test "argv preserved after separator" {
     provide { std.sys.MemFs } {
-        let r = parse(["run","--allow-net","--no-net","--","echo","","--json"] )?
+        let r = parse(["run","--no-net","--","echo","","--json"] )?
         assert !r.json && r.args.len() == 3 && r.args[1] == "" && r.args[2] == "--json"
         assert r.policy.network == "none"
     }
@@ -159,5 +183,34 @@ test "argv preserved after separator" {
 test "unknown flags rejected" {
     provide { std.sys.MemFs } {
         assert (try parse(["run","--typo","--","true"])).is_err()
+    }
+}
+test "singleton options cannot override each other" {
+    provide { std.sys.MemFs } {
+        for flag in ["--no-net","--allow-localhost","--allow-net"] {
+            for other in ["--no-net","--allow-localhost","--allow-net"] {
+                assert (try parse(["check",flag.clone(),other.clone()])).is_err()
+            }
+        }
+        assert (try parse(["check","--cwd","a","--cwd","b"])).is_err()
+        assert (try parse(["check","--timeout","1s","--timeout","2s"])).is_err()
+        assert (try parse(["check","--dry-run","--show-profile"])).is_err()
+        assert (try parse(["check","--json","--json"])).is_err()
+    }
+}
+test "lists append and child flags remain literal" {
+    provide { std.sys.MemFs } {
+        let r = parse(["run","--ro","a","--ro","b","--rw","c","--rw","d","--deny","e","--deny","f","--keep-env","A","--keep-env","B","--","cmd","--allow-net","--no-net"] )?
+        assert r.policy.ro.len() == 2 && r.policy.rw.len() == 2 && r.policy.deny.len() == 2 && r.policy.keep.len() == 2
+        assert r.args.len() == 3 && r.args[1] == "--allow-net"
+    }
+}
+test "only check can omit the target" {
+    provide { std.sys.MemFs } {
+        assert parse(["check"])?.preview
+        assert (try parse(["run","--dry-run"])).is_err()
+        assert (try parse(["run","--show-profile","--",""])).is_err()
+        assert (try parse(["run","--timeout","--","true"])).is_err()
+        assert (try parse(["check","--cwd",""])).is_err()
     }
 }

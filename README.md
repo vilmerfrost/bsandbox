@@ -6,6 +6,15 @@ calls the operating system. The executable needs only system libraries.
 
 ## Start here
 
+Use this instead of raw sandbox-exec / uncontained commands.
+
+```sh
+bsandbox run --env-clean --timeout 2s -- /usr/bin/true
+```
+
+Use `--help` alone or after `run`, `check`, `doctor` or `torture-check`.
+`bsandbox --version` prints `bsandbox 1.0.0`.
+
 Build with Blood 0.0.26 and Clang. Use the checked-in dependency lock.
 
 ```sh
@@ -31,6 +40,9 @@ mkdir -p input output
 Use a flat TOML table. [example.toml](example.toml) lists all fields.
 The CLI appends to lists and overrides scalar settings. Unknown keys, wrong
 types, malformed input, unsupported flags and unresolved grants stop the run.
+Only `--ro`, `--rw`, `--deny` and `--keep-env` can repeat. Choose at most
+one network flag. A single CLI value still overrides the corresponding TOML value.
+Use `./` before a relative filename that starts with `--` or equals `-h`.
 
 | TOML | CLI | Default and behavior |
 | --- | --- | --- |
@@ -47,10 +59,15 @@ types, malformed input, unsupported flags and unresolved grants stop the run.
 
 Use `~/` for the caller's home. The policy filename is relative to the caller.
 Existing paths are canonicalized, including macOS temporary directory aliases.
+Spaces and quotes in paths are supported. Control characters such as newlines
+are rejected in policy values and resolved paths.
 The filesystem root cannot be a working directory or a user grant.
 
 `check` and `run --dry-run` print the generated plan without launching a command.
-`--show-profile` requests the same output. Use `--json` for machine-readable
+`--show-profile` is an alias for `--dry-run`. Use only one. Every `run`
+requires `-- COMMAND`, even in preview mode. Arguments after the separator
+belong to the child. Use `check` to preview without a command. Linux builds
+the printable plan only for previews. Use `--json` for machine-readable
 plans or diagnostics. A preview of private temporary storage uses a disposable path.
 
 ## Results
@@ -63,6 +80,8 @@ means no terminating signal.
 
 Normal exit codes pass through unchanged. Signal exits use 128 plus the signal.
 A timeout kills the process group and returns 124. Invalid input returns 2.
+Usage errors identify the offending input on stderr and show a valid example.
+Help and version return 0. Failed torture checks return 1.
 An unavailable backend or `BSANDBOX_OFF=1` refuses execution with 78.
 Execution failures return 126 or 127. Use `doctor --json` to test enforcement
 in the current environment. A nested Seatbelt refusal also returns 78.
@@ -110,8 +129,9 @@ blood build --release
 bsynth scan --repo .
 ```
 
-The torture suite makes disposable fixtures, checks kernel errno values, exercises a
-live loopback listener and verifies timeout cleanup. It measures 20 launches each
+The torture suite checks CLI output and exit codes, quoted paths through symlinks,
+inherited descriptor cleanup, kernel errno values, a live loopback listener and
+timeout cleanup in disposable fixtures. It measures 20 launches each
 of the version command, bare `/usr/bin/true` and sandboxed `/usr/bin/true` in
 an empty directory. Overhead is the difference of the last two means. Seatbelt
 initialization and filesystem scanning can exceed 1 ms. Larger grants cost more.

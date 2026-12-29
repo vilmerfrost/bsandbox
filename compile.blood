@@ -48,7 +48,8 @@ fn add_rule(mut plan: Plan, mode: str, path: str) {
     plan.rules.push_str(mode)
     plan.rules.push_str(path)
     plan.rules.push_byte(0)
-    plan.profile.push("$mode ${quote(path)}\n")
+    // Only previews have a header. Execution needs just the binary rules.
+    if !plan.profile.is_empty() { plan.profile.push("$mode ${quote(path)}\n") }
 }
 
 // Landlock grants accumulate. Split ancestors of exclusions into independent siblings.
@@ -146,12 +147,15 @@ fn seccomp(net: str, files: bool) -> std.bytes.Bytes {
     b
 }
 
-fn compile_plan(r: Roots, net: str) -> Plan needs { std.os.Libc } fails { Invalid } {
+fn compile_plan(r: Roots, net: str, preview: bool) -> Plan needs { std.os.Libc } fails { Invalid } {
     if std.os.target() is .MacOs {
         let s = seatbelt(r, net)
         return Plan { rules: cstring(s), profile: s }
     }
-    let p = Plan { profile: "Landlock ABI >= 3\nR read, W read/write, C brokered create/list, L list, D deny\nseccomp x86_64 network=$net deny ptrace mount kexec_load bpf io_uring and privileged operations\n" }
+    let p = Plan {}
+    if preview {
+        p.profile = "Landlock ABI >= 3\nR read, W read/write, C brokered create/list, L list, D deny\nseccomp x86_64 network=$net deny ptrace mount kexec_load bpf io_uring and privileged operations\n"
+    }
     for path in r.system { grant(mut p, r, path, false, 0)? }
     for path in r.ro { grant(mut p, r, path, false, 0)? }
     for path in r.rw { grant(mut p, r, path, true, 0)? }
@@ -163,6 +167,16 @@ fn compile_plan(r: Roots, net: str) -> Plan needs { std.os.Libc } fails { Invali
 
 test "SBPL quoted strings" { assert quote("a\"b\\c") == "\"a\\\"b\\\\c\"" }
 test "filter instruction alignment" { assert seccomp("none", false).len() % 8 == 0 }
+test "Linux execution omits display text and keeps identical rules" {
+    let run = Plan {}
+    let preview = Plan { profile: "header\n" }
+    for mode in ["R","W","C","L","D"] {
+        add_rule(mut run,mode,"/quoted \"path\"")
+        add_rule(mut preview,mode,"/quoted \"path\"")
+    }
+    assert run.profile.is_empty() && preview.profile.contains("D ${quote("/quoted \"path\"")}")
+    assert run.rules.to_str()? == preview.rules.to_str()?
+}
 test "deny wins over exceptions" {
     let r = Roots { cwd: "/x", rw: ["/x"], deny: ["/x/.env"], exceptions: ["/x/.env"] }
     assert seatbelt(r, "none").ends_with("process-exec (subpath \"/x/.env\"))\n")

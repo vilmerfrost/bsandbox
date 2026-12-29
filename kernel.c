@@ -119,13 +119,6 @@ int bs_run(char *data,size_t size,char *rules,size_t nr,void *filter,size_t byte
            uint64_t ms,int flags,int *sig,int *timed) {
     if (!nr || (bytes && !filter)) return 78;
     for (int i=0;i<3;i++) if (fcntl(i,F_GETFD)<0 && open("/dev/null",O_RDWR)!=i) return 78;
-    int pair[2],status=0,local=flags&4;
-    char *tmp=next(data), *p=next(tmp), **env=calloc(size+2,sizeof(char*));
-    if (!env || (local && socketpair(AF_UNIX,SOCK_STREAM,0,pair))) return 78;
-    char **args=env;
-    while (*p) { *args++=p; p=next(p); }
-    args++; p=next(p);
-    for (int i=0;p<data+size;i++,p=next(p)) args[i]=p;
     struct sigaction action={.sa_handler=stop};
     sigemptyset(&action.sa_mask);
     if (sigaction(SIGINT,&action,NULL) || sigaction(SIGTERM,&action,NULL) || sigaction(SIGHUP,&action,NULL)) return 78;
@@ -134,8 +127,14 @@ int bs_run(char *data,size_t size,char *rules,size_t nr,void *filter,size_t byte
 #ifdef __linux__
     if (prctl(PR_SET_CHILD_SUBREAPER,1,0,0,0)) return 78;
 #endif
-    pid_t pid=fork();
-    if (pid<0) return 78;
+    int pair[2],status=0,local=flags&4;
+    char *tmp=next(data), *p=next(tmp), **env=calloc(size+2,sizeof(char*));
+    if (!env || (local && socketpair(AF_UNIX,SOCK_STREAM,0,pair))) { free(env); return 78; }
+    char **args=env;
+    while (*p) { *args++=p; p=next(p); }
+    args++; p=next(p);
+    for (int i=0;p<data+size;i++,p=next(p)) args[i]=p;
+    pid_t pid=fork(),waited;
     if (!pid) {
         signal(SIGINT,SIG_DFL); signal(SIGTERM,SIG_DFL); signal(SIGHUP,SIG_DFL); signal(SIGPIPE,SIG_DFL);
         if (setpgid(0,0) || chdir(data) || ((flags&1) && dup2(2,1)<0)) fatal("child setup");
@@ -167,6 +166,8 @@ int bs_run(char *data,size_t size,char *rules,size_t nr,void *filter,size_t byte
         execvp(*args,args);
         int err=errno; perror("execvp"); _exit(err==ENOENT?127:126);
     }
+    free(env);
+    if (pid<0) { if (local) { close(pair[0]); close(pair[1]); } return 78; }
     setpgid(pid,pid);
 #ifdef __linux__
     int listener=-1; if (local) {
@@ -188,12 +189,12 @@ int bs_run(char *data,size_t size,char *rules,size_t nr,void *filter,size_t byte
 #endif
     }
     kill(-pid,SIGKILL); kill(pid,SIGKILL);
-    while (waitpid(pid,&status,0)<0) if (errno!=EINTR) return 78;
+    do { waited=waitpid(pid,&status,0); } while (waited<0 && errno==EINTR);
 #ifdef __linux__
     if (listener>=0) close(listener);
     while (waitpid(-1,NULL,0)>0 || errno==EINTR) {}
 #endif
-    free(env);
+    if (waited<0) return 78;
     if (WIFSIGNALED(status)) *sig=WTERMSIG(status);
     return *timed?124:*sig?128+*sig:WEXITSTATUS(status);
 }

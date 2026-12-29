@@ -16,27 +16,36 @@ fn output(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
 }
 
 fn help() -> str {
-    r#"bsandbox 1.0.0
+    r#"Use this instead of raw sandbox-exec / uncontained commands
+  bsandbox run --env-clean --timeout 2s -- /usr/bin/true
+
+bsandbox 1.0.0
   bsandbox run [OPTIONS] -- COMMAND [ARG...]
-  bsandbox check [--policy FILE] [--show-profile] [--json]
+  bsandbox check [OPTIONS]
   bsandbox doctor [--json]
   bsandbox torture-check --all
   bsandbox --help | --version
 
+Run and check options (use each once unless marked repeatable)
   --policy FILE      TOML settings. CLI lists append, scalar flags override.
   --cwd DIR          Base for relative rules and the command
-  --ro DIR           Read-only root (repeatable)
+  --ro PATH          Read-only directory or file (repeatable)
   --rw DIR           Writable root (repeatable, defaults to cwd)
   --deny PATH        Always deny this subtree (repeatable)
-  --no-net           Default. Alternatives --allow-localhost or --allow-net
-  --env-clean        Pass only PATH and variables named by --keep-env NAME
+  --no-net           Default. Choose one of --no-net, --allow-localhost, --allow-net
+  --env-clean        Pass only a system PATH and kept variables
+  --keep-env NAME    Preserve a variable in clean mode (repeatable)
   --private-tmp      Create a writable temporary directory and set TMPDIR
   --timeout 500ms    Kill the process group on expiry (ms, s or m)
-  --dry-run          Print the plan without executing the command
+  --dry-run          Print the plan like check. Run still requires -- COMMAND.
+  --show-profile     Alias for --dry-run
   --json             Reserve stdout for JSON and send child output to stderr
 
-Exit 2 for invalid input, 78 for unavailable isolation, 124 on timeout.
-BSANDBOX_OFF=1 refuses execution."#
+Exit codes
+  0 success, 1 failed torture checks, 2 invalid input
+  78 isolation unavailable or BSANDBOX_OFF=1 (refuses execution)
+  124 timeout, 126 cannot execute, 127 command not found
+  Child exits pass through. Signals return 128 plus the signal number."#
 }
 
 @derive(std.Json)
@@ -100,7 +109,7 @@ struct Preview { backend: str, cwd: str, network: str, profile: str }
 fn execute(r: Request, tmp: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.os.Libc, Kernel } fails { Invalid, std.sys.IoError } {
     let start = std.perf.now_ns()
     let roots = resolve(r.policy, tmp)?
-    let plan = compile_plan(roots, r.policy.network)?
+    let plan = compile_plan(roots, r.policy.network, r.preview)?
     if r.preview {
         if r.json {
             output(std.json.encode(Preview { backend: backend(), cwd: roots.cwd.clone(), network: r.policy.network.clone(), profile: plan.profile.clone() }))?
@@ -122,21 +131,36 @@ fn execute(r: Request, tmp: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sy
 }
 
 fn dispatch(a: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc, Kernel } fails { Invalid, std.sys.IoError } {
-    if a.is_empty() || a[0] == "--help" || a[0] == "-h" || (a.len() == 2 && a[1] == "--help") { output(help())?; return 0 }
-    if a[0] == "--version" && a.len() == 1 { output("bsandbox 1.0.0")?; return 0 }
+    if a.is_empty() { fail Invalid { message: "missing subcommand" } }
+    if one_of(["--help","-h","--version"],a[0]) {
+        if a.len() > 1 { fail Invalid { message: "unexpected argument ${std.json.encode(a[1])} after ${a[0]}" } }
+        output(if a[0] == "--version" { "bsandbox 1.0.0" } else { help() })?
+        return 0
+    }
+    if !one_of(["run","check","doctor","torture-check","__probe"],a[0]) {
+        fail Invalid { message: "unknown command or option ${std.json.encode(a[0])}" }
+    }
+    if a.len() == 2 && one_of(["--help","-h"],a[1]) && a[0] != "__probe" { output(help())?; return 0 }
     if (std.sys.Env.var("BSANDBOX_OFF") ?? "") == "1" {
         std.sys.Stdio.eprintln("bsandbox disabled by BSANDBOX_OFF")
         return 78
     }
-    if a[0] == "doctor" && (a.len() == 1 || (a.len() == 2 && a[1] == "--json")) { return doctor(a.len() == 2)? }
-    if a[0] == "torture-check" && a.len() == 2 && a[1] == "--all" { return torture()? }
+    if a[0] == "doctor" || a[0] == "torture-check" {
+        let flag = if a[0] == "doctor" { "--json" } else { "--all" }
+        for i in 1..a.len() {
+            if i != 1 || a[i] != flag { fail Invalid { message: "unexpected ${std.json.encode(a[i])} for ${a[0]}" } }
+        }
+        if a[0] == "doctor" { return doctor(a.len() == 2)? }
+        if a.len() == 1 { fail Invalid { message: "torture-check requires --all" } }
+        return torture()?
+    }
     if a[0] == "__probe" && a.len() == 3 {
         let rc = try { fixture(a[1],a[2])?; 0i32 } catch { std.os.Errno { code } => code }
         output("probe=$rc")?
         if rc == 0 || rc == 1 || rc == 13 { return rc.to_u8() }
         return 99
     }
-    if a[0] != "run" && a[0] != "check" { fail Invalid { message: "unknown command or option" } }
+    if a[0] == "__probe" { fail Invalid { message: "__probe requires an operation and target" } }
     let r = parse(a)?
     if r.policy.temp {
         let tmp = std.r#test.TempDir.with_prefix("bsandbox")?
@@ -153,7 +177,7 @@ pub fn main() -> u8 {
             for word in std.os.args_bytes() { a.push(word.to_str() ?? fail Invalid { message: "non-UTF-8 argument" }) }
             dispatch(a)?
         } catch {
-            Invalid { message } => { std.sys.Stdio.eprintln("bsandbox: $message (see --help)"); 2 },
+            Invalid { message } => { std.sys.Stdio.eprintln("bsandbox: $message\nTry bsandbox run -- /usr/bin/true"); 2 },
             std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("bsandbox: I/O failed at $path"); 78 },
         }
     }

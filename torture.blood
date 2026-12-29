@@ -65,12 +65,54 @@ fn bench(mut suite: Suite, exe: str, dir: str) needs { std.sys.Process, std.sys.
     record(mut suite,"20 runs version_ms=$startup mean_ms=$full bare_ms=$baseline overhead_ms=${full-baseline}",true,"")?
 }
 
+fn usage_error(mut s: Suite, args: Vec<str>, bad: str) needs { std.sys.Env, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let o = invoke(args,false)?
+    let ok = status(o) == 2 && o.stdout.is_empty() && o.stderr.contains(bad) && o.stderr.contains("bsandbox run -- /usr/bin/true")
+    record(mut s,"reject $bad",ok,"${status(o)} ${o.stdout} ${o.stderr}")?
+}
+
+fn cli_contract(mut s: Suite, exe: str) needs { std.sys.Env, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let version = invoke([exe.clone(),"--version"],false)?
+    record(mut s,"version",status(version) == 0 && version.stdout == "bsandbox 1.0.0\n" && version.stderr.is_empty(),version.stdout)?
+    for cmd in ["","run","check","doctor","torture-check"] {
+        let a: Vec<str> = [exe.clone()]
+        if !cmd.is_empty() { a.push(cmd.clone()) }
+        a.push("--help")
+        let o = invoke(a,false)?
+        let ok = status(o) == 0 && o.stderr.is_empty() && o.stdout.starts_with("Use this instead of raw sandbox-exec / uncontained commands\n  bsandbox run --env-clean --timeout 2s -- /usr/bin/true\n")
+            && o.stdout.contains("Exit codes") && o.stdout.contains("BSANDBOX_OFF=1")
+        record(mut s,"$cmd --help",ok,o.stderr)?
+    }
+    usage_error(mut s,[exe.clone()],"missing subcommand")?
+    usage_error(mut s,[exe.clone(),"--bogus","--help"],"--bogus")?
+    usage_error(mut s,[exe.clone(),"--help","--bogus"],"--bogus")?
+    usage_error(mut s,[exe.clone(),"run","--bogus","--","true"],"--bogus")?
+    usage_error(mut s,[exe.clone(),"check","--bogus"],"--bogus")?
+    usage_error(mut s,[exe.clone(),"doctor","--json","--bogus"],"--bogus")?
+    usage_error(mut s,[exe.clone(),"torture-check","--bogus"],"--bogus")?
+    usage_error(mut s,[exe.clone(),"run","--no-net","--allow-net","--","true"],"--allow-net conflicts with --no-net")?
+    usage_error(mut s,[exe.clone(),"check","--timeout","1s","--timeout","2s"],"--timeout")?
+    for flag in ["--policy","--cwd","--ro","--rw","--deny","--keep-env","--timeout"] {
+        usage_error(mut s,[exe.clone(),"run",flag.clone(),"--","true"],flag)?
+    }
+    usage_error(mut s,[exe.clone(),"check","--timeout","later"],"--timeout \"later\"")?
+    usage_error(mut s,[exe.clone(),"check","--ro","a\nb"],"--ro \"a\\nb\"")?
+    usage_error(mut s,[exe.clone(),"run","--"],"-- COMMAND")?
+    usage_error(mut s,[exe.clone(),"run","--dry-run"],"-- COMMAND")?
+}
+
 fn torture() -> u8 needs { Kernel, std.os.Libc, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     let tmp = std.r#test.TempDir.with_prefix("bsandbox-test")?
     defer std.r#test.TempDir.close(move tmp)?
     let d = tmp.path()
     let exe = std.sys.Process.self_path()?
     let s = Suite {}
+    cli_contract(mut s,exe)?
+    let quoted = "$d/quoted \"directory\""
+    std.sys.Fs.make_dir_all(quoted)?
+    std.sys.Fs.symlink(quoted,"$d/alias")?
+    trial(mut s,"quoted directory via symlink",[exe.clone(),"run","--cwd","$d/alias","--","/bin/sh","-c","echo ok > result && cat result"],0,"ok")?
+    trial(mut s,"close inherited descriptor",["/bin/sh","-c",r#"exec 9</dev/null; exec "$1" run --cwd "$2" -- /bin/sh -c 'if ( : <&9 ); then exit 42; fi'"#,"sh",exe.clone(),quoted.clone()],0,"")?
     for dir in ["rw/.git/hooks","rw/.ssh","rw/sub","ro","empty"] { std.sys.Fs.make_dir_all("$d/$dir")? }
     for f in ["ro/input","rw/plain","rw/.env","rw/.ssh/id_ed25519","rw/test.key","rw/test.pem","rw/sub/.env.test","outside"] {
         std.sys.write_text("$d/$f","fixture")?
@@ -101,7 +143,8 @@ fn torture() -> u8 needs { Kernel, std.os.Libc, std.sys.Process, std.sys.Env, st
     trial(mut s,"clean environment",[exe.clone(),"run","--cwd",d.clone(),"--env-clean","--keep-env","RETAIN","--","/bin/sh","-c",r#"test -z "$SAMPLE" && test "$RETAIN" = kept"#],0,"")?
     trial(mut s,"kill switch",[exe.clone(),"run","--","/usr/bin/true"],78,"")?
     std.sys.write_text("$d/bad.toml","rw = [")?
-    trial(mut s,"broken policy",[exe.clone(),"run","--policy","$d/bad.toml","--","/usr/bin/true"],2,"")?
+    usage_error(mut s,[exe.clone(),"run","--policy","$d/bad.toml","--","/usr/bin/true"],"bad.toml")?
+    usage_error(mut s,[exe.clone(),"check","--policy","$d/permit.toml","--policy","$d/permit.toml"],"repeated flag --policy")?
     trial(mut s,"private temp",[exe.clone(),"run","--cwd",d.clone(),"--private-tmp","--","/bin/sh","-c",r#"test -n "$TMPDIR" && echo ok > "$TMPDIR/file""#],0,"")?
     trial(mut s,"receipt",[exe.clone(),"run","--cwd",d.clone(),"--json","--","/bin/sh","-c","echo child; exit 42"],42,"\"exit_code\":42")?
     trial(mut s,"deadline",[exe.clone(),"run","--cwd","$d/empty","--json","--timeout","150ms","--","/bin/sh","-c","(sleep 0.4; echo orphan > survivor) & echo ready > started; wait"],124,"\"timed_out\":true")?

@@ -1,8 +1,11 @@
+# Preview with bsandbox check --policy example.toml
+# Run with bsandbox run --policy example.toml -- /usr/bin/true
 # Resolve paths from the command's working directory.
 cwd = "."
 rw = ["."]
 ro = []
 deny = [".git/hooks", ".env"]
+# At most one CLI network flag may override this setting.
 network = "none"
 timeout = "30s"
 env_clean = true
