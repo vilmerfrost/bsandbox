@@ -2,6 +2,12 @@ Package {
     name: "bsandbox"
     entry: "bsandbox.main"
     deps: [
+        Dep {
+            name: "btelemetry"
+            source: .Git { url: "https://github.com/vilmerfrost/btelemetry.git", rev: "eadbecc12be38da4d1345de07addf2e2ac8194b0" }
+            caps: [.Clock, .Env, .Fs]
+            allow_ffi: true
+        }
         Dep { name: "bsafe", source: .Git { url: "https://github.com/vilmerfrost/bsafe.git", rev: "bd21c96f58007b7b8d8dda26775241bd849f531b" }, caps: [.Fs] }
         Dep { name: "toml", source: .Blood, caps: [] }
     ]

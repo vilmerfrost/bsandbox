@@ -118,6 +118,20 @@ in the current environment. A nested Seatbelt refusal also returns 78.
   metadata, isolate every IPC channel, cap memory or guarantee containment of
   descendants that leave a process group on macOS. Run as an unprivileged user.
 
+## Local telemetry
+
+`btelemetry` 0.1.0 appends a local JSON line with the tool, a known command
+name, project directory name, elapsed time, peak RSS, stdout bytes written
+by the CLI, estimated tokens and exit status. It records no arguments or
+output content and sends nothing over the network.
+Only the parent records after dispatch. The sandboxed probe skips telemetry.
+Direct child output stays on its inherited descriptors and is outside the count.
+
+The log defaults to `$XDG_CACHE_HOME/bloodtools/telemetry.jsonl` or
+`~/.cache/bloodtools/telemetry.jsonl`. Set `BLOODTOOLS_TELEMETRY_FILE` to
+choose a file. Set `BLOODTOOLS_TELEMETRY=0` or `BLOODTOOLS_NO_TELEMETRY=1`
+to disable recording, including in sensitive project directories.
+
 ## Verify
 
 ```sh

@@ -170,15 +170,60 @@ fn dispatch(a: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, s
     execute(r, "")?
 }
 
-pub fn main() -> u8 {
-    provide { std.sys.Host, std.os.Libc, Kernel } {
+// Count successful CLI writes at the service boundary, including streaming
+// responses. Forward the original bytes immediately and leave stderr alone.
+layer CountStdout(total: std.sync.Atomic<u64>): std.sys.Stdio needs { std.sys.Stdio } {
+    fn write_out(bytes: [u8]) fails { std.sys.IoError } {
+        std.sys.Stdio.write_out(bytes)?
+        let _ = total.fetch_add(bytes.len(), .Relaxed)
+    }
+    ..
+}
+
+test "telemetry uses only known command labels" {
+    assert telemetry_command("run") == "run"
+    assert telemetry_command("--help") == "help"
+    assert telemetry_command("__probe") == ""
+    assert telemetry_command("unlisted") == ""
+}
+
+fn telemetry_command(command: str) -> str {
+    match command {
+        "--help" | "-h" => "help",
+        "--version" => "version",
+        "run" => "run",
+        "check" => "check",
+        "doctor" => "doctor",
+        "torture-check" => "torture-check",
+        _ => "",
+    }
+}
+
+fn measured_cli(args: Vec<std.bytes.Bytes>, out: std.sync.Atomic<u64>) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc, Kernel }
+{
+    provide { CountStdout(out) } {
         try {
             let a: Vec<str> = []
-            for word in std.os.args_bytes() { a.push(word.to_str() ?? fail Invalid { message: "non-UTF-8 argument" }) }
+            for word in args { a.push(word.to_str() ?? fail Invalid { message: "non-UTF-8 argument" }) }
             dispatch(a)?
         } catch {
             Invalid { message } => { std.sys.Stdio.eprintln("bsandbox: $message\nTry bsandbox run -- /usr/bin/true"); 2 },
             std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("bsandbox: I/O failed at $path"); 78 },
         }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, Kernel, btelemetry.TelemetrySys } {
+        let args = std.os.args_bytes()
+        let first = if args.is_empty() { "" } else { args[0].to_str() ?? "" }
+        let out = std.sync.Atomic.new(0u64)
+        // The probe runs inside the sandbox. Only the supervising CLI records.
+        if first == "__probe" { return measured_cli(args, out) }
+        let span = btelemetry.begin("bsandbox", telemetry_command(first))
+        let code = measured_cli(args, out)
+        btelemetry.finish_with_bytes(span, out.load(.Relaxed), code)
+        code
     }
 }
