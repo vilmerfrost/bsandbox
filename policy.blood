@@ -1,6 +1,6 @@
 namespace bsandbox
 
-struct Invalid { message: str, denied: bool = false }
+struct Invalid { message: str, denied: bool = false, refused: bool = false }
 struct Policy {
     ro: Vec<str> = [],
     rw: Vec<str> = [],

@@ -1,6 +1,6 @@
 namespace bsandbox
 
-const VERSION: str = "1.1.0"
+const VERSION: str = "1.1.1"
 
 extern service Kernel {
     fn owner_access(@ptr s: [u8]) -> i32 = "bs_owner_access"
@@ -23,7 +23,7 @@ fn help() -> str {
     r#"Use this instead of raw sandbox-exec / uncontained commands
   bsandbox run --env-clean --timeout 2s -- /usr/bin/true
 
-bsandbox 1.1.0
+bsandbox 1.1.1
   bsandbox run [OPTIONS] -- COMMAND [ARG...]
   bsandbox check [OPTIONS]
   bsandbox doctor [--json]
@@ -133,7 +133,7 @@ struct Preview {
     ro: Vec<str>, rw: Vec<str>, deny: Vec<str>, exceptions: Vec<str>, timeout_ms: u64, broker: bool,
 }
 
-fn execute(r: Request, tmp: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.os.Libc, Kernel } fails { Invalid, std.sys.IoError } {
+fn execute(r: Request, tmp: str, mut outcome: Option<btelemetry.Outcome>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.os.Libc, Kernel } fails { Invalid, std.sys.IoError } {
     let start = std.perf.now_ns()
     let roots = resolve(r.policy, tmp)?
     let plan = compile_plan(roots, r.policy.network, r.preview)?
@@ -154,6 +154,7 @@ fn execute(r: Request, tmp: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sy
     if plan.broker { flags = flags + 4 }
     let denial = cstring(refusal(Kernel.restricted() != 0))
     let code = Kernel.run(payload(r, roots.cwd, tmp), plan.rules, plan.filter, r.policy.timeout, flags, mut sig, mut timed, mut fault, denial)
+    outcome = kernel_outcome(timed, fault, code)
     if r.json {
         // The shared errno is set before exec. A child can itself return 78, 126 or 127.
         if fault != 0 && timed == 0 && sig == 0 {
@@ -192,7 +193,20 @@ fn cleanup(move tmp: std.r#test.TempDir) needs { std.sys.Fs, std.sys.Stdio, Kern
     }
 }
 
-fn dispatch(a: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc, Kernel } fails { Invalid, std.sys.IoError } {
+// A child can return a supervisor exit code even when no deadline or policy fired.
+fn kernel_outcome(timed: i32, fault: i32, code: i32) -> Option<btelemetry.Outcome> {
+    if timed != 0 { return .Some(.Timeout) }
+    if fault != 0 && (code == 78 || fault == std.os.EPERM || fault == std.os.EACCES) { return .Some(.Refused) }
+    .None
+}
+
+test "only supervisor failures override child telemetry" {
+    assert kernel_outcome(1, 0, 124) == .Some(.Timeout)
+    assert kernel_outcome(0, std.os.EPERM, 78) == .Some(.Refused)
+    assert kernel_outcome(0, 0, 78).is_none() && kernel_outcome(0, 0, 124).is_none()
+}
+
+fn dispatch(a: Vec<str>, mut outcome: Option<btelemetry.Outcome>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc, Kernel } fails { Invalid, std.sys.IoError } {
     if a.is_empty() { fail Invalid { message: "missing subcommand" } }
     if one_of(["--help","-h","--version"],a[0]) {
         if a.len() > 1 { fail Invalid { message: "unexpected argument ${std.json.encode(a[1])} after ${a[0]}" } }
@@ -204,6 +218,7 @@ fn dispatch(a: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, s
     }
     if a.len() == 2 && one_of(["--help","-h"],a[1]) && a[0] != "__probe" { output(help())?; return 0 }
     if (std.sys.Env.var("BSANDBOX_OFF") ?? "") == "1" {
+        outcome = .Some(.Refused)
         return diagnostic(wants_json(a),"bsandbox disabled by BSANDBOX_OFF",false,78)
     }
     if a[0] == "doctor" || a[0] == "torture-check" {
@@ -226,9 +241,9 @@ fn dispatch(a: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, s
     if r.policy.temp {
         let tmp = std.r#test.TempDir.with_prefix("bsandbox")?
         defer cleanup(move tmp)
-        return execute(r, tmp.path())?
+        return execute(r, tmp.path(), mut outcome)?
     }
-    execute(r, "")?
+    execute(r, "", mut outcome)?
 }
 
 // Count successful CLI writes at the service boundary, including streaming
@@ -290,7 +305,7 @@ priv fn diagnostic(json: bool, message: str, denied: bool, code: u8) -> u8 needs
     exit
 }
 
-fn measured_cli(args: Vec<std.bytes.Bytes>, out: std.sync.Atomic<u64>) -> u8
+fn measured_cli(args: Vec<std.bytes.Bytes>, out: std.sync.Atomic<u64>, mut outcome: Option<btelemetry.Outcome>) -> u8
     needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc, Kernel }
 {
     provide { CountStdout(out) } {
@@ -299,10 +314,17 @@ fn measured_cli(args: Vec<std.bytes.Bytes>, out: std.sync.Atomic<u64>) -> u8
         for word in args { a.push(word.to_str() ?? { malformed = true; "" }) }
         try {
             if malformed { fail Invalid { message: "non-UTF-8 argument" } }
-            dispatch(a)?
+            dispatch(a, mut outcome)?
         } catch {
-            Invalid { message, denied } => diagnostic(wants_json(a),message,denied,2),
-            std.sys.IoError { path, kind } => diagnostic(wants_json(a),"I/O failed at $path",inspection_error("",kind).denied,78),
+            Invalid { message, denied, refused } => {
+                if denied || refused { outcome = .Some(.Refused) }
+                diagnostic(wants_json(a),message,denied,2)
+            },
+            std.sys.IoError { path, kind } => {
+                let denied = inspection_error("",kind).denied
+                if denied { outcome = .Some(.Refused) }
+                diagnostic(wants_json(a),"I/O failed at $path",denied,78)
+            },
         }
     }
 }
@@ -312,11 +334,13 @@ pub fn main() -> u8 {
         let args = std.os.args_bytes()
         let first = if args.is_empty() { "" } else { args[0].to_str() ?? "" }
         let out = std.sync.Atomic.new(0u64)
+        let outcome: Option<btelemetry.Outcome> = .None
         // The probe runs inside the sandbox. Only the supervising CLI records.
-        if first == "__probe" { return measured_cli(args, out) }
+        if first == "__probe" { return measured_cli(args, out, mut outcome) }
         let span = btelemetry.begin("bsandbox", telemetry_command(first))
-        let code = measured_cli(args, out)
-        btelemetry.finish_with_bytes(span, out.load(.Relaxed), code)
+        let code = measured_cli(args, out, mut outcome)
+        let result = outcome ?? (if code == 0 { btelemetry.Outcome.Ok } else { btelemetry.Outcome.Error })
+        btelemetry.finish_with_bytes_and_outcome(span, out.load(.Relaxed), code, result)
         code
     }
 }

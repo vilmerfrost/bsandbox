@@ -179,7 +179,7 @@ fn resolve(p: Policy, temp: str) -> Roots needs { Kernel, std.sys.Fs, std.sys.En
     let fence = credential_fence()
     let scanned: Vec<str> = []
     for path in user {
-        if protected_name(fence,path) && !r.exceptions.contains(path) { fail Invalid { message: "protected root $path" } }
+        if protected_name(fence,path) && !r.exceptions.contains(path) { fail Invalid { message: "protected root $path", refused: true } }
         let st = inspect_stat(path,"cannot stat grant")?
         if st.kind == .Dir {
             directory(path)?
@@ -235,7 +235,7 @@ test "stat preserves permission errors without exposing entry names" {
         for reason in [std.sys.IoKind.Denied,std.sys.IoKind.NotPermitted,std.sys.IoKind.NotFound,std.sys.IoKind.Invalid] {
             provide { DenyStat(reason) } {
                 let result = try { inspect_stat("private-name","cannot inspect directory entry")?; false } catch {
-                    Invalid { message, denied } => !message.contains("private-name") && denied == (reason == .Denied || reason == .NotPermitted),
+                    Invalid { message, denied, .. } => !message.contains("private-name") && denied == (reason == .Denied || reason == .NotPermitted),
                 }
                 assert result
             }
