@@ -13,7 +13,7 @@ bsandbox run --env-clean --timeout 2s -- /usr/bin/true
 ```
 
 Use `--help` alone or after `run`, `check`, `doctor` or `torture-check`.
-`bsandbox --version` prints `bsandbox 1.1.1`.
+`bsandbox --version` prints `bsandbox 1.2.0`.
 
 Build with Blood 0.0.28 and Clang. Use the checked-in dependency lock.
 
@@ -147,7 +147,7 @@ return 78. Check the outer policy and access to the requested roots.
   an empty record buffer go straight to Landlock unless they request creation.
   Directory creation, removal, renames and alternative open
   APIs can be more restrictive there. Use a separate output directory for builds.
-- At launch, bsandbox compiles the default bsafe 0.3.0 name policy once for
+- At launch, bsandbox compiles the default bsafe 0.4.0 name policy once for
   all user-granted trees. Exact exceptions apply only after path resolution.
   It protects existing credentials, including `.ssh`, `.aws`, `.gnupg`,
   `.env*`, `*.key`, `*.pem`, `.kube/config`, `.docker/config.json` and
@@ -169,7 +169,7 @@ return 78. Check the outer policy and access to the requested roots.
 
 ## Local telemetry
 
-`btelemetry` 0.3.0 appends a local JSON line with the tool, a known command
+`btelemetry` 0.4.0 appends a local JSON line with the tool, a known command
 name, project directory name, elapsed time, peak RSS, stdout bytes written
 by the CLI, estimated tokens and exit status.
 The outcome distinguishes a policy refusal or disabled run (`refused`) from an expired deadline (`timeout`). A child that exits 78 or 124 on its own still counts as `error`. It records no arguments or

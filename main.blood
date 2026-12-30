@@ -1,6 +1,6 @@
 namespace bsandbox
 
-const VERSION: str = "1.1.1"
+const VERSION: str = "1.2.0"
 
 extern service Kernel {
     fn owner_access(@ptr s: [u8]) -> i32 = "bs_owner_access"
@@ -23,7 +23,7 @@ fn help() -> str {
     r#"Use this instead of raw sandbox-exec / uncontained commands
   bsandbox run --env-clean --timeout 2s -- /usr/bin/true
 
-bsandbox 1.1.1
+bsandbox 1.2.0
   bsandbox run [OPTIONS] -- COMMAND [ARG...]
   bsandbox check [OPTIONS]
   bsandbox doctor [--json]
