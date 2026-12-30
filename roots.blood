@@ -62,8 +62,13 @@ fn under_other_root(path: str, roots: Vec<str>) -> bool {
     false
 }
 
-fn protected_name(s: str) -> bool {
-    if !bsafe.fence.check_path(bsafe.fence.FencePolicy.default(), s).is_allowed() { return true }
+fn credential_fence() -> bsafe.fence.CompiledFence {
+    // Exact exceptions belong to the canonical grant checks, never the name fence.
+    bsafe.fence.CompiledFence.new(bsafe.fence.FencePolicy.default())
+}
+
+fn protected_name(fence: bsafe.fence.CompiledFence, s: str) -> bool {
+    if !fence.is_allowed(s) { return true }
     for part in s.split("/") {
         if part.starts_with(".env") || part.ends_with(".key") || part.ends_with(".pem") { return true }
     }
@@ -93,13 +98,13 @@ fn entries(path: str) -> Vec<std.sys.DirEntry> needs { std.os.Libc } fails { Inv
     d.entries
 }
 
-fn inspect(root: str, mut roots: Roots) needs { Kernel, std.sys.Fs, std.os.Libc } fails { Invalid } {
+fn inspect(root: str, fence: bsafe.fence.CompiledFence, mut roots: Roots) needs { Kernel, std.sys.Fs, std.os.Libc } fails { Invalid } {
     let todo: Vec<str> = [root.clone()]
     loop {
         if todo.is_empty() { break }
         let dir = todo.pop() ?? break
         if covered(dir, roots.deny) { continue }
-        let protected_name_parent = protected_name(dir)
+        let protected_name_parent = protected_name(fence,dir)
         // Keep creation brokered even if the only credential is an allowed file.
         if protected_name_parent || dir.ends_with("/.kube") || dir.ends_with("/.docker") || dir.ends_with("/.config/gh") {
             roots.split.push(dir.clone())
@@ -117,7 +122,7 @@ fn inspect(root: str, mut roots: Roots) needs { Kernel, std.sys.Fs, std.os.Libc 
                 kind = st.kind
                 if kind == .File && st.nlink != 1 { roots.deny.push(path); continue }
             }
-            if (protected_name_parent || protected_name(path[offset..path.len()].clone())) && !roots.exceptions.contains(path) && !has_child(path,roots.exceptions) {
+            if (protected_name_parent || protected_name(fence,path[offset..path.len()].clone())) && !roots.exceptions.contains(path) && !has_child(path,roots.exceptions) {
                 if kind == .Symlink {
                     let target = resolve_path(path,true)?
                     if !target.is_empty() { roots.deny.push(target) }
@@ -171,14 +176,15 @@ fn resolve(p: Policy, temp: str) -> Roots needs { Kernel, std.sys.Fs, std.sys.En
     if p.rw.is_empty() { r.rw.push(cwd.clone()) }
     let user = r.ro.clone()
     for path in r.rw { user.push(path.clone()) }
+    let fence = credential_fence()
     let scanned: Vec<str> = []
     for path in user {
-        if protected_name(path) && !r.exceptions.contains(path) { fail Invalid { message: "protected root $path" } }
+        if protected_name(fence,path) && !r.exceptions.contains(path) { fail Invalid { message: "protected root $path" } }
         let st = inspect_stat(path,"cannot stat grant")?
         if st.kind == .Dir {
             directory(path)?
             if !covered(path,scanned) && !under_other_root(path,user) {
-                inspect(path,mut r)?
+                inspect(path,fence,mut r)?
                 scanned.push(path.clone())
             }
         } else if r.rw.contains(path) { fail Invalid { message: "--rw requires a directory at $path" } }
@@ -237,8 +243,9 @@ test "stat preserves permission errors without exposing entry names" {
     }
 }
 test "secrets and examples" {
-    for s in [".kube/config",".docker/config.json",".config/gh/hosts.yml",".env",".env.dev",".env.example",".aws",".gnupg",".ssh","host.key","cert.pem"] { assert protected_name(s) }
-    assert !protected_name("readme")
+    let fence = credential_fence()
+    for s in [".kube/config",".docker/config.json",".config/gh/hosts.yml",".env",".env.dev",".env.example",".aws",".gnupg",".ssh","host.key","cert.pem","work/.SSH/config","work/.config/gh/hosts.yml"] { assert protected_name(fence,s) }
+    assert !protected_name(fence,"readme")
 }
 
 test "dangling denials preserve the link under a canonical parent" {

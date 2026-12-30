@@ -1,6 +1,6 @@
 namespace bsandbox
 
-const VERSION: str = "1.0.2"
+const VERSION: str = "1.1.0"
 
 extern service Kernel {
     fn owner_access(@ptr s: [u8]) -> i32 = "bs_owner_access"
@@ -23,7 +23,7 @@ fn help() -> str {
     r#"Use this instead of raw sandbox-exec / uncontained commands
   bsandbox run --env-clean --timeout 2s -- /usr/bin/true
 
-bsandbox 1.0.2
+bsandbox 1.1.0
   bsandbox run [OPTIONS] -- COMMAND [ARG...]
   bsandbox check [OPTIONS]
   bsandbox doctor [--json]
@@ -46,7 +46,9 @@ Run and check options (use each once unless marked repeatable)
   --show-profile     Alias for --dry-run
   --json             Print one plan, receipt, diagnostic or error. Child output goes to stderr.
   check --json       Include roots, exceptions, timeout_ms, broker and the profile
-  doctor --json      Include version, restricted and Linux broker_available
+  doctor --json      Check available and restricted. Linux also reports landlock_abi,
+                     seccomp and a separate broker_available listener probe.
+  torture-check --all  Compare unrestricted controls with kernel allow and deny results.
 
 Exit codes
   0 success, 1 failed torture checks, 2 invalid input

@@ -1,7 +1,7 @@
 # bsandbox
 
 Run a command with filesystem and network restrictions on macOS arm64 or Linux x86-64.
-The CLI, TOML parser, policy compiler and tests use Blood 0.0.26. A small C11 shim
+The CLI, TOML parser, policy compiler and tests use Blood 0.0.28. A small C11 shim
 calls the operating system. The executable needs only system libraries.
 
 ## Start here
@@ -13,9 +13,9 @@ bsandbox run --env-clean --timeout 2s -- /usr/bin/true
 ```
 
 Use `--help` alone or after `run`, `check`, `doctor` or `torture-check`.
-`bsandbox --version` prints `bsandbox 1.0.2`.
+`bsandbox --version` prints `bsandbox 1.1.0`.
 
-Build with Blood 0.0.26 and Clang. Use the checked-in dependency lock.
+Build with Blood 0.0.28 and Clang. Use the checked-in dependency lock.
 
 ```sh
 blood pkg fetch
@@ -80,9 +80,11 @@ plans or diagnostics. A preview of private temporary storage uses a disposable p
 and `broker`. The latter is true when Linux needs the broker for file creation
 or loopback connections. `doctor --json` reports the CLI `version`, inherited
 `restricted` status and `broker_available` alongside backend availability.
-The broker probe installs a notification filter and duplicates its listener
-through a pidfd. On macOS, `broker_available` is false because Seatbelt
-handles the rules directly.
+On Linux, look for `landlock_abi` of at least 3 and `seccomp: true`.
+`available` checks that the base profile installs. Policies that need a broker
+also require `broker_available`. That probe installs a notification filter
+and duplicates its listener through a pidfd. On macOS, `broker_available`
+is false because Seatbelt handles the rules directly.
 
 ## Results
 
@@ -145,7 +147,8 @@ return 78. Check the outer policy and access to the requested roots.
   an empty record buffer go straight to Landlock unless they request creation.
   Directory creation, removal, renames and alternative open
   APIs can be more restrictive there. Use a separate output directory for builds.
-- The pinned bsafe policy checks the names in user-granted trees at launch.
+- At launch, bsandbox compiles the default bsafe 0.2.0 name policy once for
+  all user-granted trees. Exact exceptions apply only after path resolution.
   It protects existing credentials, including `.ssh`, `.aws`, `.gnupg`,
   `.env*`, `*.key`, `*.pem`, `.kube/config`, `.docker/config.json` and
   `.config/gh/hosts.yml`. Multiply linked files are excluded.
@@ -166,10 +169,12 @@ return 78. Check the outer policy and access to the requested roots.
 
 ## Local telemetry
 
-`btelemetry` 0.1.0 appends a local JSON line with the tool, a known command
+`btelemetry` 0.2.0 appends a local JSON line with the tool, a known command
 name, project directory name, elapsed time, peak RSS, stdout bytes written
 by the CLI, estimated tokens and exit status. It records no arguments or
-output content and sends nothing over the network.
+output content and sends nothing over the network. The optional variables
+`BLOODTOOLS_TELEMETRY_MODEL`, `BLOODTOOLS_TELEMETRY_ACCOUNT` and
+`BLOODTOOLS_TELEMETRY_PROVIDER` add validated labels to the local record.
 Only the parent records after dispatch. The sandboxed probe skips telemetry.
 Direct child output stays on its inherited descriptors and is outside the count.
 
@@ -185,6 +190,7 @@ blood check
 blood lint
 blood test
 blood build --release
+./bsandbox doctor --json
 ./bsandbox torture-check --all
 bsynth scan --repo . --json
 ```
@@ -193,8 +199,13 @@ The torture suite checks CLI output and exit codes, quoted paths through symlink
 inherited descriptor cleanup, blocked nested inspection and setup, secret-file
 denials, ancestor renames, JSON diagnostics, kernel errno values, a live
 loopback listener, supervisor signals, private temp and timeout cleanup in
-disposable fixtures. A one-second idle wait checks for fewer than 400 context
-switches to catch millisecond polling. The suite measures 20 launches each
+disposable fixtures. It opens the same file for writing directly, under a
+writable grant and under a read-only grant. It connects to the same loopback
+listener directly, with networking disabled and with each network grant.
+The denial probes require the child to report EPERM or EACCES and exit with
+that errno. The suite also checks brokered file creation and reopening.
+A one-second idle wait checks for fewer than 400 context switches to catch
+millisecond polling. The suite measures 20 launches each
 of the version command, bare `/usr/bin/true` and sandboxed `/usr/bin/true` in
 an empty directory. Overhead is the difference of the last two means. Seatbelt
 initialization and filesystem scanning can exceed 1 ms. Larger grants cost more.

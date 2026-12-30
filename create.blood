@@ -43,7 +43,8 @@ fn broker_path(raw: str) -> str {
     if !raw.starts_with("/") || raw.ends_with("/") || raw.ends_with("/.") || raw.len() > 4095 { return "" }
     if raw.split("/").contains("..") { return "" }
     let path = std.path.normalize(raw)
-    if protected_name(path) || protected_name(std.path.parent(path) ?? "") { return "" }
+    let fence = credential_fence()
+    if protected_name(fence,path) || protected_name(fence,std.path.parent(path) ?? "") { return "" }
     path
 }
 

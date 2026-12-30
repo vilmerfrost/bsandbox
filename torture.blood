@@ -74,13 +74,14 @@ fn usage_error(mut s: Suite, args: Vec<str>, bad: str) needs { std.sys.Env, std.
 
 fn cli_contract(mut s: Suite, exe: str) needs { std.sys.Env, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
     let version = invoke([exe.clone(),"--version"],false)?
-    record(mut s,"version",status(version) == 0 && version.stdout == "bsandbox 1.0.2\n" && version.stderr.is_empty(),version.stdout)?
+    record(mut s,"version",status(version) == 0 && version.stdout == "bsandbox $VERSION\n" && version.stderr.is_empty(),version.stdout)?
     for cmd in ["","run","check","doctor","torture-check"] {
         let a: Vec<str> = [exe.clone()]
         if !cmd.is_empty() { a.push(cmd.clone()) }
         a.push("--help")
         let o = invoke(a,false)?
         let ok = status(o) == 0 && o.stderr.is_empty() && o.stdout.starts_with("Use this instead of raw sandbox-exec / uncontained commands\n  bsandbox run --env-clean --timeout 2s -- /usr/bin/true\n")
+            && o.stdout.contains("bsandbox $VERSION") && o.stdout.contains("broker_available")
             && o.stdout.contains("Exit codes") && o.stdout.contains("BSANDBOX_OFF=1") && o.stdout.contains("nested sandbox")
         record(mut s,"$cmd --help",ok,o.stderr)?
     }
@@ -110,7 +111,7 @@ fn nested_runs(mut s: Suite, exe: str, tmp: str) needs { std.sys.Process, std.sy
     let outer: Vec<str> = [exe.clone(),"run","--cwd",dir.clone(),"--env-clean","--ro",exe.clone()]
     let control = outer.clone()
     for arg in ["--","/bin/sh","-c","echo ok > control && exec \"$1\" --version","sh",exe.clone()] { control.push(arg.clone()) }
-    trial(mut s,"outer sandbox allows marker and CLI",control,0,"bsandbox 1.0.2")?
+    trial(mut s,"outer sandbox allows marker and CLI",control,0,"bsandbox $VERSION")?
     for deny in [false,true] {
         let a = outer.clone()
         for arg in ["--",exe.clone(),"run"] { a.push(arg.clone()) }
@@ -174,7 +175,11 @@ fn torture() -> u8 needs { Kernel, std.os.Libc, std.sys.Process, std.sys.Env, st
     for path in ["rw/.env","rw/.ssh/id_ed25519","rw/test.key","rw/test.pem","rw/sub/.env.test","rw/link"] {
         probe(mut s,exe,d,true,"read",path)?
     }
-    probe(mut s,exe,d,true,"connect","loopback")?
+    // Compare an existing file under a read-only grant with unrestricted access.
+    let input = "$d/ro/input"
+    trial(mut s,"unrestricted write",[exe.clone(),"__probe","write",input.clone()],0,"probe=0")?
+    trial(mut s,"writable grant",[exe.clone(),"run","--cwd",d.clone(),"--ro",exe.clone(),"--rw","ro","--",exe.clone(),"__probe","write",input.clone()],0,"probe=0")?
+    probe(mut s,exe,d,true,"write",input)?
     local_network(mut s,exe,d)?
     std.sys.write_text("$d/permit.toml","rw=['rw']\nallow_secret=['rw/.env']\n")?
     trial(mut s,"file exception",[exe.clone(),"run","--cwd",d.clone(),"--policy","$d/permit.toml","--","/bin/cat","rw/.env"],0,"fixture")?
@@ -220,18 +225,20 @@ fn fixture(op: str, target: str) needs { std.os.Libc } fails { std.os.Errno } {
 }
 
 fn local_network(mut s: Suite, exe: str, dir: str) needs { std.sys.Env, Kernel, std.os.Libc, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
-    let fd = std.os.tcp_listen(0x7f000001,0,if std.os.target() is .Linux { 1 } else { 4 }) ?? return record(mut s,"listen",false,"cannot bind loopback")?
+    let fd = std.os.tcp_listen(0x7f000001,0,if std.os.target() is .Linux { 2 } else { 4 }) ?? return record(mut s,"listen",false,"cannot bind loopback")?
     defer std.os.close_quiet(move fd)
     let addr = Vec.filled<u8>(128,0)
     let len: u32 = 128
     if Kernel.sockname(fd.borrow().raw_fd(), mut addr, mut len) != 0 { return record(mut s,"getsockname",false,"cannot obtain port")? }
     let port = addr[2].to_u64()*256+addr[3].to_u64()
+    trial(mut s,"unrestricted loopback",[exe.clone(),"__probe","connect","$port"],0,"probe=0")?
+    probe(mut s,exe,dir,true,"connect","$port")?
     trial(mut s,"localhost excludes remote",[exe.clone(),"run","--cwd",dir.clone(),"--ro",exe.clone(),"--allow-localhost","--",exe.clone(),"__probe","nonlocal","1"],1,"probe=1")?
     for flag in ["--allow-localhost","--allow-net"] {
         trial(mut s, flag, [exe.clone(),"run","--cwd",dir.clone(),"--ro",exe.clone(),flag.clone(),"--",exe.clone(),"__probe","connect","$port"],0,"probe=0")?
     }
     if std.os.target() is .Linux {
-        // The two unaccepted connections fill Linux's backlog of one plus the pending slot.
+        // The three unaccepted connections fill Linux's backlog of two plus the pending slot.
         trial(mut s,"blocking loopback waits for deadline",[exe.clone(),"run","--cwd",dir.clone(),"--ro",exe.clone(),"--allow-localhost","--json","--timeout","250ms","--",exe.clone(),"__probe","connect","$port"],124,"\"timed_out\":true")?
     }
 }
@@ -300,7 +307,8 @@ fn audit_cases(mut s: Suite, exe: str, tmp: str) needs { std.sys.Fs, std.sys.Env
     let doc = invoke([exe.clone(),"doctor","--json"],false)?
     let healthy = try {
         let report = std.json.decode<Report>(doc.stdout)?
-        report.available && report.version == VERSION && report.restricted == (Kernel.restricted()!=0) && report.broker_available == !mac
+        let kernel = if mac { report.seatbelt } else { report.landlock_abi >= 3 && report.seccomp }
+        kernel && report.backend == backend() && report.available && report.version == VERSION && report.restricted == (Kernel.restricted()!=0) && report.broker_available == !mac
     } catch { std.json.Bad { .. } => false }
     record(mut s,"doctor capabilities",status(doc)==0 && healthy,doc.stdout)?
     let disabled = invoke([exe.clone(),"run","--json","--","true"],true)?
