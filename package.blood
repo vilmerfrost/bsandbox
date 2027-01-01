@@ -1,21 +1,23 @@
 Package {
     name: "bsandbox"
     version: "1.2.0"
-    toolchain: "0.0.28"
+    toolchain: "0.0.30"
     entry: "bsandbox.main"
     deps: [
         Dep {
             name: "btelemetry"
-            source: .Git { url: "https://github.com/vilmerfrost/btelemetry.git", rev: "f826017df245b5faca62a52fab8d761d337dd74c" }
+            source: .Git { url: "https://github.com/vilmerfrost/btelemetry.git", rev: "a799c5ae9b9c2e89adea758faba76786eba658ba" }
             caps: [.Clock, .Env, .Fs]
             allow_ffi: true
         }
-        Dep { name: "bsafe", source: .Git { url: "https://github.com/vilmerfrost/bsafe.git", rev: "66326db0a7387d1e6336007b6783b87f23225165" }, caps: [.Fs] }
+        Dep { name: "bsafe", source: .Git { url: "https://github.com/vilmerfrost/bsafe.git", rev: "3fdf67b81db1f736e43bbb25644c440523136567" }, caps: [.Fs] }
         Dep { name: "toml", source: .Blood, caps: [] }
     ]
     ffi: Ffi {
         symbols: ["bs_*", "readlink", "getsockname"]
-        macos: Link { c_sources: ["kernel.c"], c_flags: ["-std=c11"] }
-        linux: Link { c_sources: ["kernel.c"], c_flags: ["-std=c11"] }
+        links: [
+            Link { target: "macos", c_sources: ["kernel.c"], c_flags: ["-std=c11"] }
+            Link { target: "linux", c_sources: ["kernel.c"], c_flags: ["-std=c11"] }
+        ]
     }
 }

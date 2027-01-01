@@ -1,6 +1,6 @@
 # bsandbox engineering
 
-Use Blood 0.0.28. Before editing, run `blood guide`, `blood guide std`,
+Use Blood 0.0.30. Before editing, run `blood guide`, `blood guide std`,
 `blood guide packages`, `blood guide ffi`, `blood guide list`, `blood show` on
 the affected symbols and `blood map --hotspots`.
 

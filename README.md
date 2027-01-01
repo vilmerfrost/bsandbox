@@ -1,7 +1,7 @@
 # bsandbox
 
 Run a command with filesystem and network restrictions on macOS arm64 or Linux x86-64.
-The CLI, TOML parser, policy compiler and tests use Blood 0.0.28. A small C11 shim
+The CLI, TOML parser, policy compiler and tests use Blood 0.0.30. A small C11 shim
 calls the operating system. The executable needs only system libraries.
 
 ## Start here
@@ -15,7 +15,7 @@ bsandbox run --env-clean --timeout 2s -- /usr/bin/true
 Use `--help` alone or after `run`, `check`, `doctor` or `torture-check`.
 `bsandbox --version` prints `bsandbox 1.2.0`.
 
-Build with Blood 0.0.28 and Clang. Use the checked-in dependency lock.
+Build with Blood 0.0.30 and Clang. Use the checked-in dependency lock.
 
 ```sh
 blood pkg fetch
